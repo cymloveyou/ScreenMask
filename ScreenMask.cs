@@ -226,32 +226,27 @@ namespace ScreenMask
                     sb.AppendLine("✗ 键鼠钩子：安装失败（键盘 err=" + eKb + "，鼠标 err=" + eMs + "），可能被安全软件拦截");
                 }
 
-                // 2) 截屏：毛玻璃背景取图要用
+                // 2) 毛玻璃背景：锁屏时随机生成云雾噪声（不截屏），这里试生成一次验证 GDI+ 绘图可用
                 try
                 {
-                    Rectangle vs = SystemInformation.VirtualScreen;
-                    using (Bitmap b = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb))
+                    using (Bitmap b = FrostedGlass.Generate(SystemInformation.VirtualScreen))
                     {
-                        using (Graphics g = Graphics.FromImage(b))
-                        {
-                            g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
-                        }
                     }
-                    sb.AppendLine("✓ 屏幕截屏：成功（毛玻璃背景取图用）");
+                    sb.AppendLine("✓ 毛玻璃背景：生成成功（纯随机云雾，不截屏）");
                 }
                 catch (Exception ex)
                 {
                     allOk = false;
-                    sb.AppendLine("✗ 屏幕截屏：失败（" + ex.Message + "）");
+                    sb.AppendLine("✗ 毛玻璃背景：生成失败（" + ex.Message + "）");
                 }
 
-                // 3) 注册表策略：写入 4 个策略后立即按备份还原（火绒最常见弹授权的就是这一步）
+                // 3) 注册表策略：写入 5 个策略后立即按备份还原（火绒最常见弹授权的就是这一步）
                 string err;
                 bool applied = PolicyManager.Apply(out err);
                 bool restored = PolicyManager.RestoreFromBackup();
                 if (applied && restored)
                 {
-                    sb.AppendLine("✓ 注册表策略：写入并已还原（禁用锁定/注销/切换用户/任务管理器）");
+                    sb.AppendLine("✓ 注册表策略：写入并已还原（禁用锁定/注销/切换用户/更改密码/任务管理器）");
                 }
                 else if (applied && !restored)
                 {
@@ -412,7 +407,7 @@ namespace ScreenMask
             _lblPreflight.ForeColor = Color.DimGray;
             _lblPreflight.TextAlign = ContentAlignment.TopLeft;
             _lblPreflight.SetBounds(24, 222, 420, 66);
-            _lblPreflight.Text = "首次使用建议先点“授权测试”：会先试装键鼠钩子、截屏、写一次注册表策略并还原。期间键鼠都能正常用，若火绒等杀毒/防火墙弹授权窗，请点“允许 / 记住选择”。";
+            _lblPreflight.Text = "首次使用建议先点“授权测试”：会先试装键鼠钩子、试生成毛玻璃背景、写一次注册表策略并还原。期间键鼠都能正常用，若火绒等杀毒/防火墙弹授权窗，请点“允许 / 记住选择”。";
             Controls.Add(_lblPreflight);
 
             _btnStart = new Button();
@@ -580,11 +575,13 @@ namespace ScreenMask
     {
         private const string PolicyKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Policies\System";
 
-        // 注意顺序：DisableTaskMgr 在这台机器上写入耗时可达数秒，放到最后，其余三个瞬时生效
+        // 注意顺序：DisableTaskMgr 在这台机器上写入耗时可达数秒，放到最后，其余几个瞬时生效
+        // 对应 Ctrl+Alt+Del 安全界面上的选项：锁定 / 注销 / 切换用户 / 更改密码 / 任务管理器
         private static readonly string[] Names = new string[] {
             "DisableLockWorkstation",
             "NoLogoff",
             "HideFastUserSwitching",
+            "DisableChangePassword",
             "DisableTaskMgr"
         };
 
@@ -774,85 +771,94 @@ namespace ScreenMask
         public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     }
 
-    // 毛玻璃背景：锁屏瞬间截一张桌面，重度块平均模糊后再双三次放回全屏，并叠一层深色
+    // 毛玻璃背景：完全不截屏，用固定种子生成一张固定的低分辨率云雾噪声（同一张图每次锁屏都一样），
+    // 模糊后双三次放大铺满全屏并缓存；因为根本没有屏幕像素，凑近也看不到任何字迹
     static class FrostedGlass
     {
-        public static Bitmap Capture(Rectangle vs)
+        private static readonly object Sync = new object();
+        private static Bitmap _cached;
+
+        public static Bitmap Generate(Rectangle vs)
         {
-            using (Bitmap raw = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb))
+            lock (Sync)
             {
-                using (Graphics g = Graphics.FromImage(raw))
+                if (_cached != null && _cached.Width == vs.Width && _cached.Height == vs.Height)
                 {
-                    g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+                    return _cached;
                 }
+                Bitmap bmp = Build(vs);
+                _cached = bmp;
+                return bmp;
+            }
+        }
 
-                int rw = raw.Width, rh = raw.Height;
-                BitmapData bd = raw.LockBits(new Rectangle(0, 0, rw, rh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                int[] src = new int[rw * rh];
-                Marshal.Copy(bd.Scan0, src, 0, src.Length);
-                raw.UnlockBits(bd);
+        private static Bitmap Build(Rectangle vs)
+        {
+            int rw = Math.Max(1, vs.Width), rh = Math.Max(1, vs.Height);
 
-                // 1) 每约 30x30 像素块求平均颜色（字迹在这一步就被彻底抹平）
-                int sw = Math.Max(4, rw / 30);
-                int sh = Math.Max(4, rh / 30);
-                int[] small = new int[sw * sh];
-                for (int y = 0; y < sh; y++)
+            // 1) 低分辨率格子（约 64 像素一格）= 大团云雾（粗网格双线性插值）+ 细碎噪声
+            int sw = Math.Max(8, rw / 64);
+            int sh = Math.Max(8, rh / 64);
+            Random rnd = new Random(20261230); // 固定种子：图案固定不变
+
+            int cw = Math.Max(2, sw / 4 + 1);
+            int ch = Math.Max(2, sh / 4 + 1);
+            double[] coarse = new double[cw * ch];
+            for (int i = 0; i < coarse.Length; i++) coarse[i] = rnd.NextDouble() * 2.0 - 1.0;
+
+            int[] small = new int[sw * sh];
+            for (int y = 0; y < sh; y++)
+            {
+                double fy = (double)y / (sh - 1) * (ch - 1);
+                int cy0 = (int)Math.Floor(fy);
+                if (cy0 > ch - 2) cy0 = ch - 2;
+                double ty = fy - cy0;
+                for (int x = 0; x < sw; x++)
                 {
-                    int y0 = y * rh / sh, y1 = (y + 1) * rh / sh;
-                    for (int x = 0; x < sw; x++)
-                    {
-                        int x0 = x * rw / sw, x1 = (x + 1) * rw / sw;
-                        long r = 0, gr = 0, b = 0, cnt = 0;
-                        for (int yy = y0; yy < y1; yy++)
-                        {
-                            int row = yy * rw;
-                            for (int xx = x0; xx < x1; xx++)
-                            {
-                                int p = src[row + xx];
-                                b += p & 0xFF;
-                                gr += (p >> 8) & 0xFF;
-                                r += (p >> 16) & 0xFF;
-                                cnt++;
-                            }
-                        }
-                        int ri = (int)(r / cnt), gi = (int)(gr / cnt), bi = (int)(b / cnt);
-                        small[y * sw + x] = unchecked((int)(0xFF000000u | ((uint)ri << 16) | ((uint)gi << 8) | (uint)bi));
-                    }
-                }
+                    double fx = (double)x / (sw - 1) * (cw - 1);
+                    int cx0 = (int)Math.Floor(fx);
+                    if (cx0 > cw - 2) cx0 = cw - 2;
+                    double tx = fx - cx0;
+                    double v00 = coarse[cy0 * cw + cx0], v10 = coarse[cy0 * cw + cx0 + 1];
+                    double v01 = coarse[(cy0 + 1) * cw + cx0], v11 = coarse[(cy0 + 1) * cw + cx0 + 1];
+                    double big = (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
+                    double fine = rnd.NextDouble() * 2.0 - 1.0;
+                    double t = big * 0.75 + fine * 0.35;
+                    if (t < -1.0) t = -1.0; else if (t > 1.0) t = 1.0;
 
-                // 2) 小块上再做两遍 3x3 均值，过渡更柔和
-                small = Blur3(small, sw, sh, 2);
-
-                // 3) 暗化蒙层直接算进小块像素（不用 GDI+ 半透明叠色：实测放大后 FillRectangle 半透明只生效约六成）
-                const int tintAlpha = 155, tR = 10, tG = 12, tB = 18;
-                for (int i = 0; i < small.Length; i++)
-                {
-                    int v = small[i];
-                    int r = (v >> 16) & 0xFF, g2 = (v >> 8) & 0xFF, b2 = v & 0xFF;
-                    r = (r * (255 - tintAlpha) + tR * tintAlpha + 127) / 255;
-                    g2 = (g2 * (255 - tintAlpha) + tG * tintAlpha + 127) / 255;
-                    b2 = (b2 * (255 - tintAlpha) + tB * tintAlpha + 127) / 255;
-                    small[i] = unchecked((int)(0xFF000000u | ((uint)r << 16) | ((uint)g2 << 8) | (uint)b2));
-                }
-
-                // 4) 放大回全屏
-                using (Bitmap sb = new Bitmap(sw, sh, PixelFormat.Format32bppArgb))
-                {
-                    BitmapData sbd = sb.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-                    Marshal.Copy(small, 0, sbd.Scan0, small.Length);
-                    sb.UnlockBits(sbd);
-
-                    Bitmap big = new Bitmap(rw, rh, PixelFormat.Format32bppArgb);
-                    using (Graphics g = Graphics.FromImage(big))
-                    {
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.CompositingQuality = CompositingQuality.HighQuality;
-                        g.DrawImage(sb, new Rectangle(0, 0, rw, rh), 0, 0, sw, sh, GraphicsUnit.Pixel);
-                    }
-                    return big;
+                    // 深灰蓝云雾：亮度约 50~145，平均约 93
+                    int r = Clamp255((int)Math.Round(88 + 38 * t));
+                    int g = Clamp255((int)Math.Round(92 + 40 * t));
+                    int b = Clamp255((int)Math.Round(100 + 44 * t));
+                    small[y * sw + x] = unchecked((int)(0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | (uint)b));
                 }
             }
+
+            // 2) 两遍 3x3 均值（反正放大后本来就很糊）
+            small = Blur3(small, sw, sh, 2);
+
+            // 3) 双三次放大铺满全屏
+            using (Bitmap sb = new Bitmap(sw, sh, PixelFormat.Format32bppArgb))
+            {
+                BitmapData sbd = sb.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(small, 0, sbd.Scan0, small.Length);
+                sb.UnlockBits(sbd);
+
+                Bitmap big = new Bitmap(rw, rh, PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(big))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.DrawImage(sb, new Rectangle(0, 0, rw, rh), 0, 0, sw, sh, GraphicsUnit.Pixel);
+                }
+                return big;
+            }
+        }
+
+        private static int Clamp255(int v)
+        {
+            return v < 0 ? 0 : (v > 255 ? 255 : v);
         }
 
         private static int[] Blur3(int[] p, int w, int h, int passes)
@@ -961,16 +967,16 @@ namespace ScreenMask
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
             UpdateStyles();
 
-            // 毛玻璃：在窗口显示之前先截当前桌面并模糊成背景；失败则退回纯黑不透明
+            // 毛玻璃：在窗口显示之前随机生成一张云雾噪声背景（不截屏）；失败则退回纯黑不透明
             try
             {
-                _backdrop = FrostedGlass.Capture(Bounds);
+                _backdrop = FrostedGlass.Generate(Bounds);
                 BackColor = Color.FromArgb(12, 14, 20);
             }
             catch (Exception ex)
             {
                 _backdrop = null;
-                Log("FrostedGlass capture failed: " + ex.ToString());
+                Log("FrostedGlass generate failed: " + ex.ToString());
             }
         }
 
