@@ -229,10 +229,8 @@ namespace ScreenMask
                 // 2) 毛玻璃背景：锁屏时随机生成云雾噪声（不截屏），这里试生成一次验证 GDI+ 绘图可用
                 try
                 {
-                    using (Bitmap b = FrostedGlass.Generate(SystemInformation.VirtualScreen))
-                    {
-                    }
-                    sb.AppendLine("✓ 毛玻璃背景：生成成功（纯随机云雾，不截屏）");
+                    FrostedGlass.Generate(SystemInformation.VirtualScreen);
+                    sb.AppendLine("✓ 毛玻璃背景：生成成功");
                 }
                 catch (Exception ex)
                 {
@@ -246,7 +244,7 @@ namespace ScreenMask
                 bool restored = PolicyManager.RestoreFromBackup();
                 if (applied && restored)
                 {
-                    sb.AppendLine("✓ 注册表策略：写入并已还原（禁用锁定/注销/切换用户/更改密码/任务管理器）");
+                    sb.AppendLine("✓ 注册表策略：写入并已还原（5 项）");
                 }
                 else if (applied && !restored)
                 {
@@ -276,15 +274,125 @@ namespace ScreenMask
         }
     }
 
-    // 启动小界面：设置解锁按键、密码，点“现在锁屏”开始
+    static class UiDraw
+    {
+        public static GraphicsPath Rounded(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = radius * 2f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            if (d <= 0)
+            {
+                p.AddRectangle(r);
+                return p;
+            }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    // 圆角输入框容器（内部放无边框 TextBox）
+    class RoundBox : Panel
+    {
+        public int Radius = 10;
+        public Color FillColor = Color.White;
+        public Color BorderColor = Color.FromArgb(223, 228, 237);
+
+        public RoundBox()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Transparent;
+        }
+
+        public void SetColors(Color fill, Color border)
+        {
+            FillColor = fill;
+            BorderColor = border;
+            Invalidate();
+            Update();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (GraphicsPath p = UiDraw.Rounded(r, Radius))
+            {
+                using (SolidBrush b = new SolidBrush(FillColor)) g.FillPath(b, p);
+                using (Pen pen = new Pen(BorderColor, 1.2f)) g.DrawPath(pen, p);
+            }
+        }
+    }
+
+    // 圆角扁平按钮（带悬停/按下配色）
+    class RoundButton : Button
+    {
+        public int Radius = 10;
+        public Color NormalColor = Color.White;
+        public Color HoverColor = Color.White;
+        public Color PressColor = Color.White;
+        public Color TextColor = Color.Black;
+        private bool _hover;
+        private bool _down;
+
+        public RoundButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+            Font = new Font("Microsoft YaHei", 10f);
+            MouseEnter += delegate { _hover = true; Invalidate(); };
+            MouseLeave += delegate { _hover = false; _down = false; Invalidate(); };
+            MouseDown += delegate { _down = true; Invalidate(); };
+            MouseUp += delegate { _down = false; Invalidate(); };
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs pevent) { }
+
+        protected override void OnPaint(PaintEventArgs pevent)
+        {
+            Graphics g = pevent.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            Color c = !Enabled ? Color.FromArgb(203, 211, 224) : (_down ? PressColor : (_hover ? HoverColor : NormalColor));
+            using (GraphicsPath p = UiDraw.Rounded(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius))
+            using (SolidBrush b = new SolidBrush(c))
+            {
+                g.FillPath(b, p);
+            }
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height),
+                Enabled ? TextColor : Color.FromArgb(248, 249, 252),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
     class SettingsForm : Form
     {
+        private const int CardX = 20, CardY = 76, CardW = 420, CardH = 424;
+        private static readonly Color BoxFill = Color.FromArgb(245, 247, 251);
+        private static readonly Color BoxBorder = Color.FromArgb(223, 229, 239);
+        private static readonly Color Accent = Color.FromArgb(46, 107, 230);
+
+        private RoundBox _keyBox;
+        private RoundBox _pwdBox;
+        private RoundBox _statusBox;
         private TextBox _txtKeys;
         private TextBox _txtPwd;
-        private Button _btnStart;
-        private Button _btnDefault;
+        private RoundButton _btnStart;
+        private RoundButton _btnDefault;
+        private RoundButton _btnPreflight;
         private Button _btnEye;
-        private Button _btnPreflight;
         private Label _lblPreflight;
         private bool _preflightBusy;
         private readonly HashSet<int> _held = new HashSet<int>();
@@ -300,64 +408,107 @@ namespace ScreenMask
             _maskFactory = maskFactory;
             _keys = (int[])cfg.Keys.Clone();
 
-            Text = "屏幕遮罩锁 - 设置";
-            ClientSize = new Size(470, 372);
+            Text = "ScreenMask · 屏幕遮罩锁";
+            ClientSize = new Size(460, 520);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Microsoft YaHei", 10f);
-            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei", 9.5f);
+            BackColor = Color.FromArgb(243, 245, 249);
             KeyPreview = true;
+            DoubleBuffered = true;
 
+            // 解锁按键
             Label l1 = new Label();
             l1.Text = "解锁按键";
-            l1.SetBounds(24, 22, 100, 26);
+            l1.Font = new Font("Microsoft YaHei", 10.5f, FontStyle.Bold);
+            l1.ForeColor = Color.FromArgb(31, 41, 55);
+            l1.BackColor = Color.White;
+            l1.SetBounds(44, 96, 120, 22);
             Controls.Add(l1);
 
-            _txtKeys = new TextBox();
-            _txtKeys.ReadOnly = true;
-            _txtKeys.TabStop = false;
-            _txtKeys.BackColor = Color.FromArgb(245, 245, 245);
-            _txtKeys.TextAlign = HorizontalAlignment.Center;
-            _txtKeys.Font = new Font("Microsoft YaHei", 12f, FontStyle.Bold);
-            _txtKeys.SetBounds(130, 18, 310, 34);
-            _txtKeys.Cursor = Cursors.Hand;
-            Controls.Add(_txtKeys);
-
             Label l1h = new Label();
-            l1h.Text = "用鼠标点一下上面的框，然后同时按住想用的按键（如 C + K），或单个键（如 F12），最多 3 个键";
-            l1h.ForeColor = Color.Gray;
-            l1h.Font = new Font("Microsoft YaHei", 9f);
-            l1h.SetBounds(24, 58, 420, 42);
+            l1h.Text = "点击后按下想用的按键（最多 3 个）";
+            l1h.Font = new Font("Microsoft YaHei", 8.5f);
+            l1h.ForeColor = Color.FromArgb(148, 158, 174);
+            l1h.BackColor = Color.White;
+            l1h.TextAlign = ContentAlignment.MiddleRight;
+            l1h.SetBounds(170, 96, 246, 22);
             Controls.Add(l1h);
 
+            _keyBox = new RoundBox();
+            _keyBox.Radius = 10;
+            _keyBox.FillColor = BoxFill;
+            _keyBox.BorderColor = BoxBorder;
+            _keyBox.SetBounds(44, 120, 372, 48);
+            Controls.Add(_keyBox);
+
+            _txtKeys = new TextBox();
+            _txtKeys.BorderStyle = BorderStyle.None;
+            _txtKeys.ReadOnly = true;
+            _txtKeys.TabStop = false;
+            _txtKeys.BackColor = BoxFill;
+            _txtKeys.ForeColor = Color.FromArgb(17, 24, 39);
+            _txtKeys.TextAlign = HorizontalAlignment.Center;
+            _txtKeys.Font = new Font("Microsoft YaHei", 13.5f, FontStyle.Bold);
+            _txtKeys.Cursor = Cursors.Hand;
+            _txtKeys.SetBounds(14, 10, 344, 28);
+            _keyBox.Controls.Add(_txtKeys);
+
+            // 解锁密码
             Label l2 = new Label();
             l2.Text = "解锁密码";
-            l2.SetBounds(24, 116, 100, 26);
+            l2.Font = new Font("Microsoft YaHei", 10.5f, FontStyle.Bold);
+            l2.ForeColor = Color.FromArgb(31, 41, 55);
+            l2.BackColor = Color.White;
+            l2.SetBounds(44, 186, 120, 22);
             Controls.Add(l2);
 
+            Label l2h = new Label();
+            l2h.Text = "数字 / 字母，最长 32 位";
+            l2h.Font = new Font("Microsoft YaHei", 8.5f);
+            l2h.ForeColor = Color.FromArgb(148, 158, 174);
+            l2h.BackColor = Color.White;
+            l2h.TextAlign = ContentAlignment.MiddleRight;
+            l2h.SetBounds(230, 186, 186, 22);
+            Controls.Add(l2h);
+
+            _pwdBox = new RoundBox();
+            _pwdBox.Radius = 10;
+            _pwdBox.FillColor = BoxFill;
+            _pwdBox.BorderColor = BoxBorder;
+            _pwdBox.SetBounds(44, 210, 372, 48);
+            Controls.Add(_pwdBox);
+
             _txtPwd = new TextBox();
+            _txtPwd.BorderStyle = BorderStyle.None;
             _txtPwd.PasswordChar = '●';
             _txtPwd.MaxLength = 32;
-            _txtPwd.Font = new Font("Microsoft YaHei", 12f);
-            _txtPwd.SetBounds(130, 112, 274, 34);
+            _txtPwd.BackColor = BoxFill;
+            _txtPwd.ForeColor = Color.FromArgb(17, 24, 39);
+            _txtPwd.Font = new Font("Microsoft YaHei", 13f);
+            _txtPwd.SetBounds(14, 10, 306, 28);
             _txtPwd.Text = cfg.Password;
+            _txtPwd.Enter += delegate { _pwdBox.SetColors(BoxFill, Accent); };
+            _txtPwd.Leave += delegate { _pwdBox.SetColors(BoxFill, BoxBorder); };
             _txtPwd.KeyPress += delegate(object s, KeyPressEventArgs ke)
             {
                 if (!char.IsControl(ke.KeyChar) && !char.IsLetterOrDigit(ke.KeyChar)) ke.Handled = true;
             };
-            Controls.Add(_txtPwd);
+            _pwdBox.Controls.Add(_txtPwd);
 
             _btnEye = new Button();
             _btnEye.Text = "👁";
-            _btnEye.Font = new Font("Segoe UI Emoji", 12f);
+            _btnEye.Font = new Font("Segoe UI Emoji", 11.5f);
             _btnEye.FlatStyle = FlatStyle.Flat;
             _btnEye.FlatAppearance.BorderSize = 0;
-            _btnEye.BackColor = Color.FromArgb(240, 240, 240);
-            _btnEye.ForeColor = Color.DimGray;
+            _btnEye.FlatAppearance.MouseOverBackColor = Color.FromArgb(232, 238, 248);
+            _btnEye.FlatAppearance.MouseDownBackColor = Color.FromArgb(224, 232, 245);
+            _btnEye.BackColor = BoxFill;
+            _btnEye.ForeColor = Color.FromArgb(107, 114, 128);
             _btnEye.TabStop = false;
             _btnEye.Cursor = Cursors.Hand;
-            _btnEye.SetBounds(404, 113, 36, 32);
+            _btnEye.SetBounds(324, 4, 44, 40);
             _btnEye.Click += delegate
             {
                 if (_txtPwd.PasswordChar == '\0')
@@ -371,65 +522,116 @@ namespace ScreenMask
                     _btnEye.Text = "🙈";
                 }
             };
-            Controls.Add(_btnEye);
+            _pwdBox.Controls.Add(_btnEye);
 
-            Label l2h = new Label();
-            l2h.Text = "只能数字和字母（不区分大小写），最长 32 位";
-            l2h.ForeColor = Color.Gray;
-            l2h.Font = new Font("Microsoft YaHei", 9f);
-            l2h.SetBounds(24, 152, 420, 24);
-            Controls.Add(l2h);
-
-            _btnDefault = new Button();
-            _btnDefault.Text = "恢复默认 (C + K)";
-            _btnDefault.Font = new Font("Microsoft YaHei", 9f);
-            _btnDefault.SetBounds(130, 186, 150, 30);
+            // 次级按钮
+            _btnDefault = new RoundButton();
+            _btnDefault.Text = "恢复默认";
+            _btnDefault.Font = new Font("Microsoft YaHei", 9.5f);
+            _btnDefault.Radius = 10;
+            _btnDefault.NormalColor = Color.FromArgb(238, 242, 249);
+            _btnDefault.HoverColor = Color.FromArgb(227, 234, 245);
+            _btnDefault.PressColor = Color.FromArgb(215, 224, 239);
+            _btnDefault.TextColor = Color.FromArgb(55, 65, 81);
+            _btnDefault.SetBounds(44, 274, 180, 40);
             _btnDefault.Click += delegate
             {
                 _capturing = false;
                 _held.Clear();
                 _keys = new int[] { 0x43, 0x4B };
-                _txtKeys.BackColor = Color.FromArgb(245, 245, 245);
+                EndCapture();
                 UpdateKeyText();
             };
             Controls.Add(_btnDefault);
 
-            _btnPreflight = new Button();
+            _btnPreflight = new RoundButton();
             _btnPreflight.Text = "授权测试";
-            _btnPreflight.Font = new Font("Microsoft YaHei", 9f);
-            _btnPreflight.SetBounds(290, 186, 150, 30);
+            _btnPreflight.Font = new Font("Microsoft YaHei", 9.5f);
+            _btnPreflight.Radius = 10;
+            _btnPreflight.NormalColor = Color.FromArgb(232, 240, 254);
+            _btnPreflight.HoverColor = Color.FromArgb(220, 232, 253);
+            _btnPreflight.PressColor = Color.FromArgb(205, 220, 251);
+            _btnPreflight.TextColor = Color.FromArgb(37, 99, 235);
+            _btnPreflight.SetBounds(236, 274, 180, 40);
             _btnPreflight.Click += delegate { RunPreflight(); };
             Controls.Add(_btnPreflight);
 
+            // 状态框
+            _statusBox = new RoundBox();
+            _statusBox.Radius = 10;
+            _statusBox.FillColor = Color.FromArgb(248, 250, 252);
+            _statusBox.BorderColor = Color.FromArgb(230, 235, 243);
+            _statusBox.SetBounds(44, 326, 372, 84);
+            Controls.Add(_statusBox);
+
             _lblPreflight = new Label();
             _lblPreflight.AutoSize = false;
+            _lblPreflight.BackColor = Color.FromArgb(248, 250, 252);
             _lblPreflight.Font = new Font("Microsoft YaHei", 8.5f);
-            _lblPreflight.ForeColor = Color.DimGray;
+            _lblPreflight.ForeColor = Color.FromArgb(130, 140, 156);
             _lblPreflight.TextAlign = ContentAlignment.TopLeft;
-            _lblPreflight.SetBounds(24, 222, 420, 66);
-            _lblPreflight.Text = "首次使用建议先点“授权测试”：会先试装键鼠钩子、试生成毛玻璃背景、写一次注册表策略并还原。期间键鼠都能正常用，若火绒等杀毒/防火墙弹授权窗，请点“允许 / 记住选择”。";
-            Controls.Add(_lblPreflight);
+            _lblPreflight.SetBounds(12, 8, 348, 68);
+            _lblPreflight.Text = "尚未测试";
+            _statusBox.Controls.Add(_lblPreflight);
 
-            _btnStart = new Button();
+            // 主按钮
+            _btnStart = new RoundButton();
             _btnStart.Text = "现在锁屏";
             _btnStart.Font = new Font("Microsoft YaHei", 14f, FontStyle.Bold);
-            _btnStart.BackColor = Color.FromArgb(0, 120, 215);
-            _btnStart.ForeColor = Color.White;
-            _btnStart.FlatStyle = FlatStyle.Flat;
-            _btnStart.FlatAppearance.BorderSize = 0;
-            _btnStart.SetBounds(130, 294, 310, 52);
+            _btnStart.Radius = 12;
+            _btnStart.NormalColor = Color.FromArgb(46, 107, 230);
+            _btnStart.HoverColor = Color.FromArgb(66, 124, 240);
+            _btnStart.PressColor = Color.FromArgb(37, 90, 200);
+            _btnStart.TextColor = Color.White;
+            _btnStart.SetBounds(44, 424, 372, 52);
             _btnStart.Click += delegate { OnStartClick(); };
             Controls.Add(_btnStart);
 
             AcceptButton = _btnStart;
 
             _txtKeys.Enter += delegate { BeginCapture(); };
-            _txtKeys.MouseDown += delegate { BeginCapture(); };
+            _txtKeys.MouseDown += delegate { BeginCapture(); HideKeyCaret(); };
             _txtKeys.Leave += delegate { EndCapture(); };
             _txtKeys.KeyDown += OnCaptureKeyDown;
             _txtKeys.KeyUp += OnCaptureKeyUp;
 
             UpdateKeyText();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            // 顶部深色标题栏
+            using (LinearGradientBrush hb = new LinearGradientBrush(new Rectangle(0, 0, Width, 112),
+                Color.FromArgb(25, 33, 51), Color.FromArgb(41, 57, 88), LinearGradientMode.Vertical))
+            {
+                g.FillRectangle(hb, 0, 0, Width, 112);
+            }
+            using (Font tf = new Font("Microsoft YaHei", 19f, FontStyle.Bold))
+            using (SolidBrush tb = new SolidBrush(Color.White))
+            {
+                g.DrawString("ScreenMask", tf, tb, 27, 14);
+            }
+            using (Font sf2 = new Font("Microsoft YaHei", 9.5f))
+            using (SolidBrush sb = new SolidBrush(Color.FromArgb(178, 192, 214)))
+            {
+                g.DrawString("屏幕遮罩锁", sf2, sb, 29, 52);
+            }
+
+            // 白色卡片 + 轻阴影
+            using (GraphicsPath sp = UiDraw.Rounded(new RectangleF(CardX, CardY + 4, CardW, CardH), 18))
+            using (SolidBrush sh = new SolidBrush(Color.FromArgb(20, 31, 45, 78)))
+            {
+                g.FillPath(sh, sp);
+            }
+            using (GraphicsPath cp = UiDraw.Rounded(new RectangleF(CardX, CardY, CardW, CardH), 18))
+            {
+                using (SolidBrush cb = new SolidBrush(Color.White)) g.FillPath(cb, cp);
+                using (Pen pen = new Pen(Color.FromArgb(226, 232, 242), 1f)) g.DrawPath(pen, cp);
+            }
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -447,8 +649,16 @@ namespace ScreenMask
         {
             _capturing = true;
             _held.Clear();
-            _txtKeys.BackColor = Color.FromArgb(255, 248, 220);
+            _txtKeys.BackColor = Color.FromArgb(255, 247, 227);
+            _txtKeys.ForeColor = Color.FromArgb(180, 83, 9);
+            _keyBox.SetColors(Color.FromArgb(255, 247, 227), Color.FromArgb(240, 160, 32));
             _txtKeys.Text = "请按下想用的按键…";
+            HideKeyCaret();
+        }
+
+        private void HideKeyCaret()
+        {
+            try { if (_txtKeys.IsHandleCreated) Native.HideCaret(_txtKeys.Handle); } catch { }
         }
 
         private void EndCapture()
@@ -456,7 +666,9 @@ namespace ScreenMask
             if (!_capturing) return;
             _capturing = false;
             _held.Clear();
-            _txtKeys.BackColor = Color.FromArgb(245, 245, 245);
+            _txtKeys.BackColor = BoxFill;
+            _txtKeys.ForeColor = Color.FromArgb(17, 24, 39);
+            _keyBox.SetColors(BoxFill, BoxBorder);
             UpdateKeyText();
         }
 
@@ -465,6 +677,7 @@ namespace ScreenMask
             if (!_capturing) return;
             e.Handled = true;
             e.SuppressKeyPress = true;
+            HideKeyCaret();
             AddHeld((int)e.KeyCode);
         }
 
@@ -486,6 +699,7 @@ namespace ScreenMask
                 list.Sort();
                 _keys = list.ToArray();
                 UpdateKeyText();
+                HideKeyCaret();
             }
         }
 
@@ -522,7 +736,7 @@ namespace ScreenMask
             Result = result;
             if (_maskFactory != null)
             {
-                // 趁设置窗口还完整盖着屏幕，先创建并显示遮罩，再关设置窗口 → 消除中间裸桌面的闪屏
+                // 先显示遮罩再关设置窗口，避免中间露出桌面一帧
                 try
                 {
                     MaskForm m = _maskFactory(result);
@@ -545,8 +759,8 @@ namespace ScreenMask
             _preflightBusy = true;
             _btnPreflight.Enabled = false;
             _btnStart.Enabled = false;
-            _lblPreflight.ForeColor = Color.FromArgb(0, 110, 190);
-            _lblPreflight.Text = "正在测试… 若杀毒软件/防火墙弹出授权窗口（现在键鼠仍可用，请直接用鼠标点），请点“允许 / 信任 / 记住选择”。";
+            _lblPreflight.ForeColor = Color.FromArgb(37, 99, 235);
+            _lblPreflight.Text = "正在测试…若有杀毒/防火墙弹窗，请点“允许 / 信任”。";
             ThreadPool.QueueUserWorkItem(delegate
             {
                 bool ok = false;
@@ -560,10 +774,8 @@ namespace ScreenMask
                         _preflightBusy = false;
                         _btnPreflight.Enabled = true;
                         _btnStart.Enabled = true;
-                        _lblPreflight.ForeColor = ok ? Color.FromArgb(20, 130, 60) : Color.FromArgb(200, 60, 20);
-                        _lblPreflight.Text = report + (ok
-                            ? "\n全部通过，可以点“现在锁屏”了。"
-                            : "\n有项目失败：请先在弹窗点“允许/信任”，或把本程序加入杀软白名单后再点一次“授权测试”。");
+                        _lblPreflight.ForeColor = ok ? Color.FromArgb(22, 130, 75) : Color.FromArgb(200, 60, 20);
+                        _lblPreflight.Text = report + (ok ? "\n全部通过" : "\n有项目失败，请允许授权后重试");
                     }));
                 }
                 catch { }
@@ -741,6 +953,9 @@ namespace ScreenMask
         public static extern bool UnhookWindowsHookEx(IntPtr hhk);
 
         [DllImport("user32.dll")]
+        public static extern bool HideCaret(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
@@ -776,7 +991,7 @@ namespace ScreenMask
     static class FrostedGlass
     {
         private static readonly object Sync = new object();
-        private static Bitmap _cached;
+        private static Bitmap _cached; // 进程内复用，调用方不要 Dispose
 
         public static Bitmap Generate(Rectangle vs)
         {
@@ -910,12 +1125,16 @@ namespace ScreenMask
         private readonly int[] _unlockKeys;
         private readonly string _password;
         private readonly string _comboText;
+        private readonly string[] _keyNames;
 
-        private readonly Font _titleFont = new Font("Microsoft YaHei", 44f, FontStyle.Bold);
-        private readonly Font _subFont = new Font("Microsoft YaHei", 18f, FontStyle.Regular);
-        private readonly Font _promptFont = new Font("Microsoft YaHei", 16f, FontStyle.Bold);
-        private readonly Font _pwdFont = new Font("Microsoft YaHei", 30f, FontStyle.Bold);
-        private readonly Font _msgFont = new Font("Microsoft YaHei", 12f, FontStyle.Regular);
+        private readonly Font _titleFont = new Font("Microsoft YaHei", 46f, FontStyle.Bold);
+        private readonly Font _subFont = new Font("Microsoft YaHei", 17f, FontStyle.Regular);
+        private readonly Font _keyFont = new Font("Microsoft YaHei", 15f, FontStyle.Bold);
+        private readonly Font _promptFont = new Font("Microsoft YaHei", 17f, FontStyle.Bold);
+        private readonly Font _pwdHintFont = new Font("Microsoft YaHei", 16f, FontStyle.Regular);
+        private readonly Font _msgFont = new Font("Microsoft YaHei", 12.5f, FontStyle.Regular);
+        private readonly Font _hintKeyFont = new Font("Microsoft YaHei", 10.5f, FontStyle.Bold);
+        private readonly Font _hintFont = new Font("Microsoft YaHei", 11f, FontStyle.Regular);
 
         private readonly HashSet<int> _down = new HashSet<int>();
         private bool _pwdMode;
@@ -936,6 +1155,7 @@ namespace ScreenMask
         private IntPtr _hookMinEnd = IntPtr.Zero;
         private IntPtr _hookReorder = IntPtr.Zero;
         private int _lastRaiseTick;
+        private bool _lastCaretOn;
 
         private ManualResetEvent _policyDone;
         private bool _policyOk;
@@ -952,6 +1172,8 @@ namespace ScreenMask
             _unlockKeys = (int[])cfg.Keys.Clone();
             _password = cfg.Password.ToLowerInvariant();
             _comboText = KeyUtil.Combo(_unlockKeys);
+            _keyNames = new string[_unlockKeys.Length];
+            for (int i = 0; i < _unlockKeys.Length; i++) _keyNames[i] = KeyUtil.Name(_unlockKeys[i]);
 
             Text = "ScreenMask";
             FormBorderStyle = FormBorderStyle.None;
@@ -1026,17 +1248,16 @@ namespace ScreenMask
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             if (_backdrop != null)
             {
                 g.DrawImageUnscaled(_backdrop, 0, 0);
             }
             else
             {
-                using (SolidBrush bg = new SolidBrush(Color.FromArgb(12, 14, 20)))
-                {
-                    g.FillRectangle(bg, ClientRectangle);
-                }
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(12, 14, 20))) g.FillRectangle(bg, ClientRectangle);
             }
+            using (SolidBrush dim = new SolidBrush(Color.FromArgb(20, 6, 9, 16))) g.FillRectangle(dim, ClientRectangle);
 
             Rectangle vs = Bounds;
             Rectangle pb = Screen.PrimaryScreen.Bounds;
@@ -1047,39 +1268,217 @@ namespace ScreenMask
             {
                 sf.Alignment = StringAlignment.Center;
                 sf.LineAlignment = StringAlignment.Center;
-                if (!_pwdMode)
+                if (!_pwdMode) PaintIdle(g, cx, cy, sf);
+                else PaintPrompt(g, cx, cy, sf);
+            }
+        }
+
+        private void PaintIdle(Graphics g, int cx, int cy, StringFormat sf)
+        {
+            using (SolidBrush halo = new SolidBrush(Color.FromArgb(24, 255, 255, 255)))
+            using (Pen haloPen = new Pen(Color.FromArgb(46, 255, 255, 255), 1.2f))
+            {
+                g.FillEllipse(halo, cx - 46, cy - 304, 92, 92);
+                g.DrawEllipse(haloPen, cx - 46, cy - 304, 92, 92);
+            }
+            DrawLockGlyph(g, cx, cy - 252, 1.1f, 245);
+
+            using (SolidBrush sh = new SolidBrush(Color.FromArgb(70, 0, 0, 0)))
+            {
+                g.DrawString("屏幕已锁定", _titleFont, sh, new RectangleF(0, cy - 193 + 4, Width, 100), sf);
+            }
+            using (SolidBrush tb = new SolidBrush(Color.White))
+            {
+                g.DrawString("屏幕已锁定", _titleFont, tb, new RectangleF(0, cy - 193, Width, 100), sf);
+            }
+
+            // 键帽 + “输入密码解锁”
+            string tail = "输入密码解锁";
+            float tailW = g.MeasureString(tail, _subFont).Width;
+            float chipH = 40f;
+            float plusW = 26f;
+            float[] chipW = new float[_keyNames.Length];
+            float total = tailW + 18f;
+            for (int i = 0; i < _keyNames.Length; i++)
+            {
+                chipW[i] = Math.Max(40f, g.MeasureString(_keyNames[i], _keyFont).Width + 22f);
+                total += chipW[i];
+                if (i > 0) total += plusW;
+            }
+            float x = cx - total / 2f;
+            float lineY = cy - 68f;
+            for (int i = 0; i < _keyNames.Length; i++)
+            {
+                RectangleF cr = new RectangleF(x, lineY - chipH / 2f, chipW[i], chipH);
+                using (GraphicsPath p = UiDraw.Rounded(cr, 9f))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(238, 255, 255, 255)))
                 {
-                    using (SolidBrush tb = new SolidBrush(Color.White))
+                    g.FillPath(b, p);
+                }
+                using (SolidBrush kb = new SolidBrush(Color.FromArgb(24, 32, 46)))
+                {
+                    g.DrawString(_keyNames[i], _keyFont, kb, cr, sf);
+                }
+                x += chipW[i];
+                if (i < _keyNames.Length - 1)
+                {
+                    using (SolidBrush pb2 = new SolidBrush(Color.FromArgb(190, 220, 227, 240)))
                     {
-                        g.DrawString("屏幕已锁定", _titleFont, tb, new RectangleF(0, cy - 220, Width, 110), sf);
+                        g.DrawString("+", _subFont, pb2, new RectangleF(x, lineY - chipH / 2f, plusW, chipH), sf);
                     }
-                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(235, 238, 245)))
+                    x += plusW;
+                }
+            }
+            using (StringFormat lf = new StringFormat())
+            using (SolidBrush tb2 = new SolidBrush(Color.FromArgb(232, 236, 244)))
+            {
+                lf.Alignment = StringAlignment.Near;
+                lf.LineAlignment = StringAlignment.Center;
+                g.DrawString(tail, _subFont, tb2, new RectangleF(x + 18f, lineY - chipH / 2f, tailW + 10f, chipH), lf);
+            }
+        }
+
+        private void PaintPrompt(Graphics g, int cx, int cy, StringFormat sf)
+        {
+            using (SolidBrush dim = new SolidBrush(Color.FromArgb(96, 5, 8, 14))) g.FillRectangle(dim, ClientRectangle);
+
+            int cardW = 600, cardH = 236;
+            RectangleF card = new RectangleF(cx - cardW / 2f, cy - cardH / 2f, cardW, cardH);
+            using (GraphicsPath shp = UiDraw.Rounded(new RectangleF(card.X, card.Y + 12, card.Width, card.Height), 22f))
+            using (SolidBrush shb = new SolidBrush(Color.FromArgb(90, 0, 0, 0)))
+            {
+                g.FillPath(shb, shp);
+            }
+            using (GraphicsPath cp = UiDraw.Rounded(card, 22f))
+            {
+                using (SolidBrush cb = new SolidBrush(Color.FromArgb(235, 22, 27, 37))) g.FillPath(cb, cp);
+                using (Pen cpen = new Pen(Color.FromArgb(56, 255, 255, 255), 1.2f)) g.DrawPath(cpen, cp);
+            }
+
+            // 标题（小锁图标 + 文字）
+            float titleW = g.MeasureString("输入解锁密码", _promptFont).Width;
+            float iconCol = 34f;
+            float groupW = iconCol + titleW;
+            float gx = cx - groupW / 2f;
+            float titleTop = card.Y + 30f;
+            DrawLockGlyph(g, gx + iconCol / 2f, titleTop + 22f, 0.52f, 235);
+            using (StringFormat lf = new StringFormat())
+            using (SolidBrush wb = new SolidBrush(Color.White))
+            {
+                lf.Alignment = StringAlignment.Near;
+                lf.LineAlignment = StringAlignment.Center;
+                g.DrawString("输入解锁密码", _promptFont, wb, new RectangleF(gx + iconCol, titleTop, titleW + 10f, 44f), lf);
+            }
+
+            // 密码槽
+            RectangleF pill = new RectangleF(cx - 210, card.Y + 86f, 420, 64);
+            using (GraphicsPath pp = UiDraw.Rounded(pill, 16f))
+            {
+                using (SolidBrush pfb = new SolidBrush(Color.FromArgb(150, 8, 12, 20))) g.FillPath(pfb, pp);
+                using (Pen ppen = new Pen(Color.FromArgb(44, 255, 255, 255), 1f)) g.DrawPath(ppen, pp);
+            }
+            float midY = pill.Y + pill.Height / 2f;
+            if (_input.Length == 0)
+            {
+                using (SolidBrush ph = new SolidBrush(Color.FromArgb(120, 146, 158, 178)))
+                {
+                    g.DrawString("请输入密码", _pwdHintFont, ph, pill, sf);
+                }
+            }
+            else
+            {
+                int n = _input.Length;
+                float spacing = n <= 16 ? 22f : 340f / n;
+                if (spacing < 8f) spacing = 8f;
+                float r = n <= 16 ? 6.5f : Math.Max(2.6f, spacing * 0.3f);
+                float totalW = (n - 1) * spacing;
+                float sx = cx - totalW / 2f;
+                using (SolidBrush db = new SolidBrush(Color.White))
+                {
+                    for (int i = 0; i < n; i++)
                     {
-                        g.DrawString("按 " + _comboText + " 输入密码解锁", _subFont, sb, new RectangleF(0, cy - 90, Width, 54), sf);
+                        g.FillEllipse(db, sx + i * spacing - r, midY - r, r * 2f, r * 2f);
+                    }
+                    bool blinkOn = ((Environment.TickCount / 530) & 1) == 0;
+                    if (blinkOn)
+                    {
+                        float caretX = sx + totalW + r + 10f;
+                        using (GraphicsPath cpath = UiDraw.Rounded(new RectangleF(caretX, midY - 15f, 2.5f, 30f), 1.2f))
+                        using (SolidBrush cb2 = new SolidBrush(Color.FromArgb(230, 255, 255, 255)))
+                        {
+                            g.FillPath(cb2, cpath);
+                        }
                     }
                 }
-                else
+            }
+
+            if (_pwdError)
+            {
+                using (SolidBrush eb = new SolidBrush(Color.FromArgb(255, 138, 128)))
                 {
-                    int px = cx - 290, py = cy - 160;
-                    using (SolidBrush p = new SolidBrush(Color.FromArgb(28, 28, 32)))
-                    {
-                        g.FillRectangle(p, px, py, 580, 320);
-                    }
-                    using (SolidBrush wb = new SolidBrush(Color.White))
-                    {
-                        g.DrawString("输入解锁密码", _promptFont, wb, new RectangleF(px, py + 28, 580, 44), sf);
-                    }
-                    string pwdText = _input.Length == 0 ? "请输入密码" : new string('●', _input.Length);
-                    using (SolidBrush pb2 = new SolidBrush(_input.Length == 0 ? Color.Gray : Color.White))
-                    {
-                        g.DrawString(pwdText, _pwdFont, pb2, new RectangleF(px, py + 96, 580, 76), sf);
-                    }
-                    string msg = _pwdError ? "密码错误，请重新输入" : "输入密码后按 Enter 确认，按 Esc 取消";
-                    using (SolidBrush mb = new SolidBrush(_pwdError ? Color.OrangeRed : Color.Gray))
-                    {
-                        g.DrawString(msg, _msgFont, mb, new RectangleF(px, py + 200, 580, 36), sf);
-                    }
+                    g.DrawString("密码错误，请重新输入", _msgFont, eb, new RectangleF(card.X, card.Y + 166f, cardW, 40f), sf);
                 }
+            }
+            else
+            {
+                DrawHintRow(g, cx, card.Y + 184f);
+            }
+        }
+
+        private void DrawHintRow(Graphics g, float cx, float cy)
+        {
+            string k1 = "Enter", t1 = "确认", k2 = "Esc", t2 = "取消";
+            float w1 = g.MeasureString(k1, _hintKeyFont).Width + 16f;
+            float t1w = g.MeasureString(t1, _hintFont).Width;
+            float w2 = g.MeasureString(k2, _hintKeyFont).Width + 16f;
+            float t2w = g.MeasureString(t2, _hintFont).Width;
+            float chipH = 26f, gap = 7f, sep = 22f;
+            float total = w1 + gap + t1w + sep + w2 + gap + t2w;
+            float x = cx - total / 2f;
+            using (StringFormat cf = new StringFormat())
+            using (StringFormat lf = new StringFormat())
+            using (SolidBrush chipBg = new SolidBrush(Color.FromArgb(40, 48, 64)))
+            using (SolidBrush chipTx = new SolidBrush(Color.FromArgb(226, 232, 242)))
+            using (SolidBrush tx = new SolidBrush(Color.FromArgb(156, 168, 187)))
+            {
+                cf.Alignment = StringAlignment.Center;
+                cf.LineAlignment = StringAlignment.Center;
+                lf.Alignment = StringAlignment.Near;
+                lf.LineAlignment = StringAlignment.Center;
+                RectangleF r1 = new RectangleF(x, cy - chipH / 2f, w1, chipH);
+                using (GraphicsPath p = UiDraw.Rounded(r1, 6f)) g.FillPath(chipBg, p);
+                g.DrawString(k1, _hintKeyFont, chipTx, r1, cf);
+                x += w1 + gap;
+                g.DrawString(t1, _hintFont, tx, new RectangleF(x, cy - chipH / 2f, t1w + 4f, chipH), lf);
+                x += t1w + sep;
+                RectangleF r2 = new RectangleF(x, cy - chipH / 2f, w2, chipH);
+                using (GraphicsPath p2 = UiDraw.Rounded(r2, 6f)) g.FillPath(chipBg, p2);
+                g.DrawString(k2, _hintKeyFont, chipTx, r2, cf);
+                x += w2 + gap;
+                g.DrawString(t2, _hintFont, tx, new RectangleF(x, cy - chipH / 2f, t2w + 4f, chipH), lf);
+            }
+        }
+
+        private static void DrawLockGlyph(Graphics g, float cx, float cy, float s, int alpha)
+        {
+            Color col = Color.FromArgb(alpha, 255, 255, 255);
+            float r = 12f * s;
+            using (Pen pen = new Pen(col, 5f * s))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, cx - r, cy - 14f * s - r, r * 2f, r * 2f, 180, 180);
+            }
+            RectangleF body = new RectangleF(cx - 18f * s, cy - 14f * s, 36f * s, 28f * s);
+            using (GraphicsPath bp = UiDraw.Rounded(body, 6f * s))
+            using (SolidBrush b = new SolidBrush(col))
+            {
+                g.FillPath(b, bp);
+            }
+            using (SolidBrush key = new SolidBrush(Color.FromArgb(Math.Min(255, alpha), 28, 34, 48)))
+            {
+                g.FillEllipse(key, cx - 3.2f * s, cy - 3.5f * s, 6.4f * s, 6.4f * s);
+                g.FillRectangle(key, cx - 1.3f * s, cy + 1f * s, 2.6f * s, 7f * s);
             }
         }
 
@@ -1337,6 +1736,16 @@ namespace ScreenMask
         {
             if (_unlocked || !IsHandleCreated) return;
             RaiseMask();
+            if (_pwdMode && _input.Length > 0)
+            {
+                bool on = ((Environment.TickCount / 530) & 1) == 0;
+                if (on != _lastCaretOn)
+                {
+                    _lastCaretOn = on;
+                    Invalidate();
+                    Update();
+                }
+            }
             try
             {
                 Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
@@ -1388,6 +1797,21 @@ namespace ScreenMask
             try { Native.SetThreadExecutionState(Native.ES_CONTINUOUS); } catch { }
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _titleFont.Dispose();
+                _subFont.Dispose();
+                _keyFont.Dispose();
+                _promptFont.Dispose();
+                _pwdHintFont.Dispose();
+                _msgFont.Dispose();
+                _hintKeyFont.Dispose();
+                _hintFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             Cleanup();
