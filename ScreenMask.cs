@@ -186,6 +186,93 @@ namespace ScreenMask
         }
     }
 
+    // 授权测试（预检）：在还没有锁屏、键鼠还能用的时候，把锁屏时要做的高风险动作先做一遍，
+    // 让杀毒软件/防火墙把授权弹窗提前弹出来，用户点“允许/信任”后再锁屏。
+    static class Preflight
+    {
+        public static string Run(out bool allOk)
+        {
+            allOk = true;
+            StringBuilder sb = new StringBuilder();
+            try
+            {
+                // 1) 低级键鼠钩子：装一个透传钩子（不拦截任何输入），验证能否安装后立即卸掉
+                Native.LowLevelProc passProc = delegate(int nCode, IntPtr wParam, IntPtr lParam)
+                {
+                    return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+                };
+                IntPtr mod = Native.GetModuleHandle(null);
+                IntPtr hKb = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, passProc, mod, 0);
+                int eKb = Marshal.GetLastWin32Error();
+                if (hKb != IntPtr.Zero) Native.UnhookWindowsHookEx(hKb);
+                IntPtr hMs = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, passProc, mod, 0);
+                int eMs = Marshal.GetLastWin32Error();
+                if (hMs != IntPtr.Zero) Native.UnhookWindowsHookEx(hMs);
+                if (hKb != IntPtr.Zero && hMs != IntPtr.Zero)
+                {
+                    sb.AppendLine("✓ 键鼠钩子：安装成功（已立即卸掉，测试期间不影响键鼠）");
+                }
+                else
+                {
+                    allOk = false;
+                    sb.AppendLine("✗ 键鼠钩子：安装失败（键盘 err=" + eKb + "，鼠标 err=" + eMs + "），可能被安全软件拦截");
+                }
+
+                // 2) 截屏：毛玻璃背景取图要用
+                try
+                {
+                    Rectangle vs = SystemInformation.VirtualScreen;
+                    using (Bitmap b = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(b))
+                        {
+                            g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+                        }
+                    }
+                    sb.AppendLine("✓ 屏幕截屏：成功（毛玻璃背景取图用）");
+                }
+                catch (Exception ex)
+                {
+                    allOk = false;
+                    sb.AppendLine("✗ 屏幕截屏：失败（" + ex.Message + "）");
+                }
+
+                // 3) 注册表策略：写入 4 个策略后立即按备份还原（火绒最常见弹授权的就是这一步）
+                string err;
+                bool applied = PolicyManager.Apply(out err);
+                bool restored = PolicyManager.RestoreFromBackup();
+                if (applied && restored)
+                {
+                    sb.AppendLine("✓ 注册表策略：写入并已还原（禁用锁定/注销/切换用户/任务管理器）");
+                }
+                else if (applied && !restored)
+                {
+                    allOk = false;
+                    sb.AppendLine("✗ 注册表策略：写入成功但还原失败，请手动运行 ScreenMask.exe --restore");
+                }
+                else
+                {
+                    allOk = false;
+                    sb.AppendLine("✗ 注册表策略：写入失败（可能被安全软件拦截，请点“允许”后重试）");
+                }
+            }
+            catch (Exception ex)
+            {
+                allOk = false;
+                sb.AppendLine("✗ 测试过程异常：" + ex.Message);
+            }
+
+            try
+            {
+                File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ScreenMask.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  Preflight allOk=" + allOk + "\r\n"
+                    + sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+            return sb.ToString().TrimEnd();
+        }
+    }
+
     // 启动小界面：设置解锁按键、密码，点“现在锁屏”开始
     class SettingsForm : Form
     {
@@ -194,6 +281,9 @@ namespace ScreenMask
         private Button _btnStart;
         private Button _btnDefault;
         private Button _btnEye;
+        private Button _btnPreflight;
+        private Label _lblPreflight;
+        private bool _preflightBusy;
         private readonly HashSet<int> _held = new HashSet<int>();
         private int[] _keys;
         private bool _capturing;
@@ -205,7 +295,7 @@ namespace ScreenMask
             _keys = (int[])cfg.Keys.Clone();
 
             Text = "屏幕遮罩锁 - 设置";
-            ClientSize = new Size(470, 330);
+            ClientSize = new Size(470, 372);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -298,6 +388,22 @@ namespace ScreenMask
             };
             Controls.Add(_btnDefault);
 
+            _btnPreflight = new Button();
+            _btnPreflight.Text = "授权测试";
+            _btnPreflight.Font = new Font("Microsoft YaHei", 9f);
+            _btnPreflight.SetBounds(290, 186, 150, 30);
+            _btnPreflight.Click += delegate { RunPreflight(); };
+            Controls.Add(_btnPreflight);
+
+            _lblPreflight = new Label();
+            _lblPreflight.AutoSize = false;
+            _lblPreflight.Font = new Font("Microsoft YaHei", 8.5f);
+            _lblPreflight.ForeColor = Color.DimGray;
+            _lblPreflight.TextAlign = ContentAlignment.TopLeft;
+            _lblPreflight.SetBounds(24, 222, 420, 66);
+            _lblPreflight.Text = "首次使用建议先点“授权测试”：会先试装键鼠钩子、截屏、写一次注册表策略并还原。期间键鼠都能正常用，若火绒等杀毒/防火墙弹授权窗，请点“允许 / 记住选择”。";
+            Controls.Add(_lblPreflight);
+
             _btnStart = new Button();
             _btnStart.Text = "现在锁屏";
             _btnStart.Font = new Font("Microsoft YaHei", 14f, FontStyle.Bold);
@@ -305,7 +411,7 @@ namespace ScreenMask
             _btnStart.ForeColor = Color.White;
             _btnStart.FlatStyle = FlatStyle.Flat;
             _btnStart.FlatAppearance.BorderSize = 0;
-            _btnStart.SetBounds(130, 248, 310, 52);
+            _btnStart.SetBounds(130, 294, 310, 52);
             _btnStart.Click += delegate { OnStartClick(); };
             Controls.Add(_btnStart);
 
@@ -410,6 +516,37 @@ namespace ScreenMask
             Result = result;
             DialogResult = DialogResult.OK;
             Close();
+        }
+
+        private void RunPreflight()
+        {
+            if (_preflightBusy) return;
+            _preflightBusy = true;
+            _btnPreflight.Enabled = false;
+            _btnStart.Enabled = false;
+            _lblPreflight.ForeColor = Color.FromArgb(0, 110, 190);
+            _lblPreflight.Text = "正在测试… 若杀毒软件/防火墙弹出授权窗口（现在键鼠仍可用，请直接用鼠标点），请点“允许 / 信任 / 记住选择”。";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                string report;
+                try { report = Preflight.Run(out ok); }
+                catch (Exception ex) { report = "✗ 测试异常：" + ex.Message; ok = false; }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        _preflightBusy = false;
+                        _btnPreflight.Enabled = true;
+                        _btnStart.Enabled = true;
+                        _lblPreflight.ForeColor = ok ? Color.FromArgb(20, 130, 60) : Color.FromArgb(200, 60, 20);
+                        _lblPreflight.Text = report + (ok
+                            ? "\n全部通过，可以点“现在锁屏”了。"
+                            : "\n有项目失败：请先在弹窗点“允许/信任”，或把本程序加入杀软白名单后再点一次“授权测试”。");
+                    }));
+                }
+                catch { }
+            });
         }
     }
 

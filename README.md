@@ -25,6 +25,7 @@ A tiny Windows utility: double-click to open a small settings window, click **Lo
 ### 功能特性
 
 - **启动设置界面**：解锁按键（同时按 1~3 个键，如 `C + K`、`F12`）、解锁密码（字母+数字）、记住上次设置（`%LOCALAPPDATA%\ScreenMask\config.txt`）、密码框小眼睛显示/隐藏。
+- **授权测试（首次推荐先点）**：锁屏前点“授权测试”，在无遮罩、键鼠可正常操作的状态下依次试装键鼠钩子（透传不拦截，测完立即卸掉）、截屏一次、写入 4 个 HKCU 策略并立即还原；火绒/防火此时弹出的授权窗可直接用鼠标点“允许/信任”，逐项显示 ✓/✗ 结果，避免“锁屏后才弹授权窗、又点不到”的死局。
 - **毛玻璃遮罩**：锁屏瞬间截屏 → 30×30 块平均 + 柔化 → 放大回全屏 → 叠深色蒙层，完全不透明，屏幕上的文字完全不可读。
 - **键鼠封锁**：`WH_KEYBOARD_LL` + `WH_MOUSE_LL` 低级钩子拦截全部按键与鼠标（含 Win、Alt+Tab、Alt+F4、Ctrl+Shift+Esc）；解锁流程（解锁按键、密码字符、退格、Enter、Esc）在钩子内部处理。
 - **Ctrl+Alt+Del 后续操作限制**：遮罩期间往 `HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\System` 写入 4 个策略：`DisableLockWorkstation`、`NoLogoff`、`HideFastUserSwitching`、`DisableTaskMgr`；解锁/退出/异常退出自动从备份还原。
@@ -39,8 +40,9 @@ A tiny Windows utility: double-click to open a small settings window, click **Lo
 2. 在弹出的“屏幕遮罩锁 - 设置”窗口里：
    - **解锁按键**：用鼠标点一下按键框（变黄），然后同时按住想用的键（如 C + K），或单键（如 F12）；最多 3 个键。支持字母、数字、F1–F24、空格、Shift/Ctrl/Alt。
    - **解锁密码**：字母+数字（不区分大小写，最长 32 位）；点右侧小眼睛可切换明文/圆点。
-3. 点 **“现在锁屏”**：立即保存设置并进入遮罩。
-4. 解锁：按解锁按键 → 输入密码 → `Enter`；密码框里按 `Esc` 取消回到遮罩；密码输错会清空提示重输。
+3. （首次使用建议）点 **“授权测试”**：此时还没锁屏、键鼠都能用，如遇杀毒/防火墙弹窗请点“允许/信任”，下方会显示各项 ✓/✗ 结果，全部通过再继续。
+4. 点 **“现在锁屏”**：立即保存设置并进入遮罩。
+5. 解锁：按解锁按键 → 输入密码 → `Enter`；密码框里按 `Esc` 取消回到遮罩；密码输错会清空提示重输。
 
 建议第一次使用前先确认自己记得住密码；如果异常退出残留了策略，运行 `ScreenMask.exe --restore` 即可恢复。
 
@@ -74,6 +76,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 - 后台程序照常运行（遮罩期间后台任务继续写文件）。
 - 置顶抗抢占：模拟每 150ms 抢一次置顶的弹窗，旧版 400ms 定时器时遮罩在最上层 10/53；新版 30ms 定时器 + WinEventHook 64/64 全胜；对每 40ms 抢一次的弹窗仍 48/22 占优。6 秒锁屏期 CPU 约 0.17s。
 - 策略生效时启动任务管理器只弹出“任务管理器已被管理员禁用”；正常解锁 / `--restore` 后 4 个策略值全部清空。
+- 授权测试：点按钮后三项（键鼠钩子安装/截屏/注册表策略写入并还原）全部返回 ✓；测试后备份文件已删除、4 个策略值已还原、未进入锁屏；接着点“现在锁屏” → C+K → 888888 → 解锁正常、策略还原。
 
 ### 已知限制与注意事项
 
@@ -94,6 +97,7 @@ A manual screen-mask lock for Windows. Double-click `ScreenMask.exe`, configure 
 ### Features
 
 - **Startup settings window**: set the unlock keys (hold 1–3 keys simultaneously, e.g. `C + K` or single `F12`), set the password (letters + digits, case-insensitive, up to 32 chars), show/hide password with the eye button. Settings are remembered across launches in `%LOCALAPPDATA%\ScreenMask\config.txt`.
+- **Preflight authorization test (recommended on first run)**: click **授权测试 (Authorization Test)** before locking. With no mask active and keyboard/mouse fully usable, it tries installing the keyboard/mouse hooks (pass-through, uninstalled immediately), takes one screenshot, and writes then immediately restores the 4 HKCU policies. If antivirus/firewall (e.g. Huorong) pops an authorization dialog, you can simply click Allow/Trust with the mouse. Each item reports ✓/✗ on the dialog, avoiding the deadlock of an AV prompt appearing after the screen is already masked.
 - **Frosted-glass mask**: at lock time a screenshot is taken, averaged into ~30×30 px blocks, smoothed, upscaled back to full screen and darkened — fully opaque, on-screen text becomes unreadable.
 - **Input blocking**: `WH_KEYBOARD_LL` + `WH_MOUSE_LL` low-level hooks swallow all keyboard and mouse input (including Win, Alt+Tab, Alt+F4, Ctrl+Shift+Esc). Only the unlock flow (unlock keys, password chars, Backspace, Enter, Esc) is handled inside the hook.
 - **Post Ctrl+Alt+Del restrictions**: while locked, writes 4 policies under `HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\System` (`DisableLockWorkstation`, `NoLogoff`, `HideFastUserSwitching`, `DisableTaskMgr`). Original values are backed up and restored on unlock/exit, also after a crash via `--restore`.
@@ -108,8 +112,9 @@ A manual screen-mask lock for Windows. Double-click `ScreenMask.exe`, configure 
 2. In the **ScreenMask - Settings** window:
    - **Unlock keys**: click the key box (it turns yellow), then hold the keys you want (e.g. `C + K`), or press a single key (e.g. `F12`). Up to 3 keys; letters, digits, F1–F24, Space, Shift/Ctrl/Alt are supported.
    - **Password**: letters + digits (case-insensitive, max 32 chars). Click the eye button to toggle plain/obfuscated display.
-3. Click **现在锁屏 (Lock Now)**: settings are saved and locking starts.
-4. Unlock: press your key combo → type the password → `Enter`. Press `Esc` in the password prompt to return to the mask; a wrong password clears the input.
+3. (Recommended on first run) Click **授权测试 (Authorization Test)**: no mask is shown and input stays usable, so you can click Allow/Trust on any antivirus/firewall prompt; ✓/✗ results are shown below.
+4. Click **现在锁屏 (Lock Now)**: settings are saved and locking starts.
+5. Unlock: press your key combo → type the password → `Enter`. Press `Esc` in the password prompt to return to the mask; a wrong password clears the input.
 
 If the app was killed while locked, run `ScreenMask.exe --restore` to restore the system policies.
 
@@ -139,6 +144,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 - Background processes keep running (a background task kept writing to a file while locked).
 - Topmost robustness: with a popup re-asserting topmost every 150 ms, the old 400 ms-timer build kept the mask on top 10/53 samples; the current 30 ms timer + WinEventHook build won 64/64; against a 40 ms popup it still won 48/22. CPU usage while locked: ~0.17 s per 6 s.
 - With policies active, launching Task Manager only shows the "disabled by administrator" dialog; after normal unlock or `--restore`, all 4 policy values are gone.
+- Authorization test: all three checks (hook install, screenshot, policy write + restore) returned ✓; afterwards the backup file was gone, the 4 policy values were restored and the app stayed unlocked; locking afterwards with C+K / 888888 unlocked normally with policies restored.
 
 ### Known limitations
 
