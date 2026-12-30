@@ -168,17 +168,25 @@ namespace ScreenMask
 
             AppConfig cfg = AppConfig.Load();
             bool skipDialog = noBlock || lockNow || autoSeconds > 0;
+            MaskForm createdMask = null;
             if (!skipDialog)
             {
-                using (SettingsForm sf = new SettingsForm(cfg))
+                // 点“现在锁屏”时：先在设置窗口还盖着屏幕的状态下创建并显示遮罩，再关掉设置窗口，
+                // 避免“设置窗口关掉→遮罩出现”之间桌面裸露一帧造成闪屏
+                using (SettingsForm sf = new SettingsForm(cfg, delegate(AppConfig c)
+                {
+                    return new MaskForm(noBlock, noExclude, autoSeconds, c);
+                }))
                 {
                     if (sf.ShowDialog() != DialogResult.OK) return;
                     cfg = sf.Result;
                     cfg.Save();
+                    createdMask = sf.CreatedMask;
                 }
             }
 
-            using (MaskForm form = new MaskForm(noBlock, noExclude, autoSeconds, cfg))
+            MaskForm form = createdMask != null ? createdMask : new MaskForm(noBlock, noExclude, autoSeconds, cfg);
+            using (form)
             {
                 Application.Run(form);
             }
@@ -287,11 +295,14 @@ namespace ScreenMask
         private readonly HashSet<int> _held = new HashSet<int>();
         private int[] _keys;
         private bool _capturing;
+        private readonly Func<AppConfig, MaskForm> _maskFactory;
 
         public AppConfig Result;
+        public MaskForm CreatedMask;
 
-        public SettingsForm(AppConfig cfg)
+        public SettingsForm(AppConfig cfg, Func<AppConfig, MaskForm> maskFactory)
         {
+            _maskFactory = maskFactory;
             _keys = (int[])cfg.Keys.Clone();
 
             Text = "屏幕遮罩锁 - 设置";
@@ -514,6 +525,21 @@ namespace ScreenMask
             result.Keys = (int[])_keys.Clone();
             result.Password = pwd;
             Result = result;
+            if (_maskFactory != null)
+            {
+                // 趁设置窗口还完整盖着屏幕，先创建并显示遮罩，再关设置窗口 → 消除中间裸桌面的闪屏
+                try
+                {
+                    MaskForm m = _maskFactory(result);
+                    m.Show();
+                    m.Refresh();
+                    CreatedMask = m;
+                }
+                catch
+                {
+                    CreatedMask = null;
+                }
+            }
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -879,12 +905,11 @@ namespace ScreenMask
         private readonly string _password;
         private readonly string _comboText;
 
-        private Label _lblTitle;
-        private Label _lblSub;
-        private Panel _panel;
-        private Label _lblPrompt;
-        private Label _lblPwd;
-        private Label _lblMsg;
+        private readonly Font _titleFont = new Font("Microsoft YaHei", 44f, FontStyle.Bold);
+        private readonly Font _subFont = new Font("Microsoft YaHei", 18f, FontStyle.Regular);
+        private readonly Font _promptFont = new Font("Microsoft YaHei", 16f, FontStyle.Bold);
+        private readonly Font _pwdFont = new Font("Microsoft YaHei", 30f, FontStyle.Bold);
+        private readonly Font _msgFont = new Font("Microsoft YaHei", 12f, FontStyle.Regular);
 
         private readonly HashSet<int> _down = new HashSet<int>();
         private bool _pwdMode;
@@ -932,12 +957,14 @@ namespace ScreenMask
             Opacity = 1.0;
             KeyPreview = false;
 
+            // 双缓冲 + 自绘：避免子控件/背景图重绘时闪现底色或桌面（导致锁屏瞬间屏幕闪）
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            UpdateStyles();
+
             // 毛玻璃：在窗口显示之前先截当前桌面并模糊成背景；失败则退回纯黑不透明
             try
             {
                 _backdrop = FrostedGlass.Capture(Bounds);
-                BackgroundImage = _backdrop;
-                BackgroundImageLayout = ImageLayout.None;
                 BackColor = Color.FromArgb(12, 14, 20);
             }
             catch (Exception ex)
@@ -945,8 +972,6 @@ namespace ScreenMask
                 _backdrop = null;
                 Log("FrostedGlass capture failed: " + ex.ToString());
             }
-
-            BuildUi();
         }
 
         private Bitmap _backdrop;
@@ -987,82 +1012,74 @@ namespace ScreenMask
             catch { }
         }
 
-        private void BuildUi()
+        protected override void OnPaintBackground(PaintEventArgs e)
         {
-            Font titleFont = new Font("Microsoft YaHei", 44f, FontStyle.Bold);
-            Font subFont = new Font("Microsoft YaHei", 18f, FontStyle.Regular);
-
-            _lblTitle = new Label();
-            _lblTitle.AutoSize = false;
-            _lblTitle.BackColor = Color.Transparent;
-            _lblTitle.ForeColor = Color.White;
-            _lblTitle.Font = titleFont;
-            _lblTitle.TextAlign = ContentAlignment.MiddleCenter;
-            _lblTitle.Text = "屏幕已锁定";
-            Controls.Add(_lblTitle);
-
-            _lblSub = new Label();
-            _lblSub.AutoSize = false;
-            _lblSub.BackColor = Color.Transparent;
-            _lblSub.ForeColor = Color.FromArgb(235, 238, 245);
-            _lblSub.Font = subFont;
-            _lblSub.TextAlign = ContentAlignment.MiddleCenter;
-            _lblSub.Text = "按 " + _comboText + " 输入密码解锁";
-            Controls.Add(_lblSub);
-
-            _panel = new Panel();
-            _panel.BackColor = Color.FromArgb(28, 28, 32);
-            _panel.Size = new Size(580, 320);
-            _panel.Visible = false;
-            Controls.Add(_panel);
-
-            _lblPrompt = new Label();
-            _lblPrompt.AutoSize = false;
-            _lblPrompt.BackColor = Color.Transparent;
-            _lblPrompt.ForeColor = Color.White;
-            _lblPrompt.Font = new Font("Microsoft YaHei", 16f, FontStyle.Bold);
-            _lblPrompt.TextAlign = ContentAlignment.MiddleCenter;
-            _lblPrompt.Text = "输入解锁密码";
-            _lblPrompt.SetBounds(0, 28, 580, 44);
-            _panel.Controls.Add(_lblPrompt);
-
-            _lblPwd = new Label();
-            _lblPwd.AutoSize = false;
-            _lblPwd.BackColor = Color.Transparent;
-            _lblPwd.ForeColor = Color.Gray;
-            _lblPwd.Font = new Font("Microsoft YaHei", 30f, FontStyle.Bold);
-            _lblPwd.TextAlign = ContentAlignment.MiddleCenter;
-            _lblPwd.Text = "请输入密码";
-            _lblPwd.SetBounds(0, 96, 580, 76);
-            _panel.Controls.Add(_lblPwd);
-
-            _lblMsg = new Label();
-            _lblMsg.AutoSize = false;
-            _lblMsg.BackColor = Color.Transparent;
-            _lblMsg.ForeColor = Color.Gray;
-            _lblMsg.Font = new Font("Microsoft YaHei", 12f, FontStyle.Regular);
-            _lblMsg.TextAlign = ContentAlignment.MiddleCenter;
-            _lblMsg.Text = "输入密码后按 Enter 确认，按 Esc 取消";
-            _lblMsg.SetBounds(0, 200, 580, 36);
-            _panel.Controls.Add(_lblMsg);
+            // 不擦除背景：整屏内容统一在 OnPaint 里一次性画完（双缓冲），避免闪现底色/桌面
         }
 
-        private void LayoutUi()
+        protected override void OnPaint(PaintEventArgs e)
         {
+            Graphics g = e.Graphics;
+            if (_backdrop != null)
+            {
+                g.DrawImageUnscaled(_backdrop, 0, 0);
+            }
+            else
+            {
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(12, 14, 20)))
+                {
+                    g.FillRectangle(bg, ClientRectangle);
+                }
+            }
+
             Rectangle vs = Bounds;
             Rectangle pb = Screen.PrimaryScreen.Bounds;
             int cx = pb.X + pb.Width / 2 - vs.X;
             int cy = pb.Y + pb.Height / 2 - vs.Y;
 
-            _lblTitle.SetBounds(0, cy - 220, Width, 110);
-            _lblSub.SetBounds(0, cy - 90, Width, 54);
-            _panel.Location = new Point(cx - _panel.Width / 2, cy - _panel.Height / 2);
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                if (!_pwdMode)
+                {
+                    using (SolidBrush tb = new SolidBrush(Color.White))
+                    {
+                        g.DrawString("屏幕已锁定", _titleFont, tb, new RectangleF(0, cy - 220, Width, 110), sf);
+                    }
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(235, 238, 245)))
+                    {
+                        g.DrawString("按 " + _comboText + " 输入密码解锁", _subFont, sb, new RectangleF(0, cy - 90, Width, 54), sf);
+                    }
+                }
+                else
+                {
+                    int px = cx - 290, py = cy - 160;
+                    using (SolidBrush p = new SolidBrush(Color.FromArgb(28, 28, 32)))
+                    {
+                        g.FillRectangle(p, px, py, 580, 320);
+                    }
+                    using (SolidBrush wb = new SolidBrush(Color.White))
+                    {
+                        g.DrawString("输入解锁密码", _promptFont, wb, new RectangleF(px, py + 28, 580, 44), sf);
+                    }
+                    string pwdText = _input.Length == 0 ? "请输入密码" : new string('●', _input.Length);
+                    using (SolidBrush pb2 = new SolidBrush(_input.Length == 0 ? Color.Gray : Color.White))
+                    {
+                        g.DrawString(pwdText, _pwdFont, pb2, new RectangleF(px, py + 96, 580, 76), sf);
+                    }
+                    string msg = _pwdError ? "密码错误，请重新输入" : "输入密码后按 Enter 确认，按 Esc 取消";
+                    using (SolidBrush mb = new SolidBrush(_pwdError ? Color.OrangeRed : Color.Gray))
+                    {
+                        g.DrawString(msg, _msgFont, mb, new RectangleF(px, py + 200, 580, 36), sf);
+                    }
+                }
+            }
         }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            LayoutUi();
             Log("OnLoad bounds=" + Bounds.ToString() + " virtual=" + SystemInformation.VirtualScreen.ToString()
                 + " noBlock=" + _noBlock + " noExclude=" + _noExclude + " autoSeconds=" + _autoSeconds
                 + " combo=" + _comboText + " frostedBackdrop=" + (_backdrop != null));
@@ -1275,13 +1292,8 @@ namespace ScreenMask
                 try { BeginInvoke(new Action(UpdateUi)); } catch { }
                 return;
             }
-            _panel.Visible = _pwdMode;
-            _lblTitle.Visible = !_pwdMode;
-            _lblSub.Visible = !_pwdMode;
-            _lblPwd.Text = _input.Length == 0 ? "请输入密码" : new string('●', _input.Length);
-            _lblPwd.ForeColor = _input.Length == 0 ? Color.Gray : Color.White;
-            _lblMsg.Text = _pwdError ? "密码错误，请重新输入" : "输入密码后按 Enter 确认，按 Esc 取消";
-            _lblMsg.ForeColor = _pwdError ? Color.OrangeRed : Color.Gray;
+            Invalidate();
+            Update();
         }
 
         private void InstallWinEvents()

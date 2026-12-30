@@ -77,6 +77,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 - 置顶抗抢占：模拟每 150ms 抢一次置顶的弹窗，旧版 400ms 定时器时遮罩在最上层 10/53；新版 30ms 定时器 + WinEventHook 64/64 全胜；对每 40ms 抢一次的弹窗仍 48/22 占优。6 秒锁屏期 CPU 约 0.17s。
 - 策略生效时启动任务管理器只弹出“任务管理器已被管理员禁用”；正常解锁 / `--restore` 后 4 个策略值全部清空。
 - 授权测试：点按钮后三项（键鼠钩子安装/截屏/注册表策略写入并还原）全部返回 ✓；测试后备份文件已删除、4 个策略值已还原、未进入锁屏；接着点“现在锁屏” → C+K → 888888 → 解锁正常、策略还原。
+- 切入锁屏无闪屏：遮罩改为双缓冲自绘并先显示遮罩再关设置窗；点“现在锁屏”后连续整屏截帧 12 帧，从完整设置窗直接切到完整毛玻璃遮罩，之后各帧字节完全一致（修复前采样帧在深色底/桌面条纹之间反复变化、伴随裸桌面 100ms+）。
 
 ### 已知限制与注意事项
 
@@ -145,6 +146,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 - Topmost robustness: with a popup re-asserting topmost every 150 ms, the old 400 ms-timer build kept the mask on top 10/53 samples; the current 30 ms timer + WinEventHook build won 64/64; against a 40 ms popup it still won 48/22. CPU usage while locked: ~0.17 s per 6 s.
 - With policies active, launching Task Manager only shows the "disabled by administrator" dialog; after normal unlock or `--restore`, all 4 policy values are gone.
 - Authorization test: all three checks (hook install, screenshot, policy write + restore) returned ✓; afterwards the backup file was gone, the 4 policy values were restored and the app stayed unlocked; locking afterwards with C+K / 888888 unlocked normally with policies restored.
+- No flash when locking: the mask is now double-buffered custom-painted and shown before the settings window closes. In a 12-frame full-screen capture after clicking Lock Now, frames jump straight from the complete settings window to the complete frosted mask, and all following frames are byte-identical (previously frames alternated between dark background and desktop stripes for ~400 ms, with the raw desktop exposed for 100 ms+).
 
 ### Known limitations
 
