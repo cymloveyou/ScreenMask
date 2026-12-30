@@ -1,0 +1,1242 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ScreenMask
+{
+    static class KeyUtil
+    {
+        public static bool IsCapturable(int vk)
+        {
+            if (vk >= 0x41 && vk <= 0x5A) return true; // A-Z
+            if (vk >= 0x30 && vk <= 0x39) return true; // 0-9
+            if (vk >= 0x70 && vk <= 0x87) return true; // F1-F24
+            if (vk == 0x10 || vk == 0x11 || vk == 0x12) return true; // Shift / Ctrl / Alt
+            if (vk == 0x20) return true; // Space
+            return false;
+        }
+
+        public static string Name(int vk)
+        {
+            if (vk >= 0x41 && vk <= 0x5A) return ((char)('A' + (vk - 0x41))).ToString();
+            if (vk >= 0x30 && vk <= 0x39) return ((char)('0' + (vk - 0x30))).ToString();
+            if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);
+            if (vk >= 0x60 && vk <= 0x69) return "小键盘" + (vk - 0x60);
+            switch (vk)
+            {
+                case 0x10: return "Shift";
+                case 0x11: return "Ctrl";
+                case 0x12: return "Alt";
+                case 0x20: return "空格";
+                case 0x0D: return "Enter";
+                case 0x09: return "Tab";
+                case 0x1B: return "Esc";
+                case 0x08: return "退格";
+            }
+            try { return ((Keys)vk).ToString(); } catch { return "VK" + vk; }
+        }
+
+        public static string Combo(int[] keys)
+        {
+            string[] parts = new string[keys.Length];
+            for (int i = 0; i < keys.Length; i++) parts[i] = Name(keys[i]);
+            return string.Join(" + ", parts);
+        }
+
+        // 低级钩子给的是左右修饰键(0xA0-0xA5)，归一到通用值，方便和设置里保存的 0x10/0x11/0x12 对上
+        public static int NormalizeHookVk(int vk)
+        {
+            if (vk == 0xA0 || vk == 0xA1) return 0x10;
+            if (vk == 0xA2 || vk == 0xA3) return 0x11;
+            if (vk == 0xA4 || vk == 0xA5) return 0x12;
+            return vk;
+        }
+    }
+
+    class AppConfig
+    {
+        public int[] Keys = new int[] { 0x43, 0x4B }; // C + K
+        public string Password = "888888";
+
+        public static string ConfigFile
+        {
+            get
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenMask");
+                return Path.Combine(dir, "config.txt");
+            }
+        }
+
+        public static AppConfig Load()
+        {
+            AppConfig c = new AppConfig();
+            try
+            {
+                if (!File.Exists(ConfigFile)) return c;
+                foreach (string line in File.ReadAllLines(ConfigFile, Encoding.UTF8))
+                {
+                    int idx = line.IndexOf('=');
+                    if (idx <= 0) continue;
+                    string k = line.Substring(0, idx).Trim();
+                    string v = line.Substring(idx + 1).Trim();
+                    if (k == "keys")
+                    {
+                        List<int> list = new List<int>();
+                        foreach (string s in v.Split(','))
+                        {
+                            int vk;
+                            if (int.TryParse(s.Trim(), out vk) && KeyUtil.IsCapturable(vk) && !list.Contains(vk)) list.Add(vk);
+                        }
+                        if (list.Count >= 1 && list.Count <= 3) c.Keys = list.ToArray();
+                    }
+                    else if (k == "pwd")
+                    {
+                        string p = v.ToLowerInvariant();
+                        if (p.Length >= 1 && p.Length <= 32) c.Password = p;
+                    }
+                }
+            }
+            catch { }
+            return c;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(ConfigFile);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("keys=" + string.Join(",", Array.ConvertAll(Keys, delegate(int x) { return x.ToString(); })));
+                sb.AppendLine("pwd=" + Password.ToLowerInvariant());
+                File.WriteAllText(ConfigFile, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool noBlock = false;
+            bool noExclude = false;
+            bool restoreOnly = false;
+            bool lockNow = false;
+            int autoSeconds = 0;
+
+            foreach (string a in args)
+            {
+                if (a == "--no-block") noBlock = true;
+                else if (a == "--no-capture-exclude") noExclude = true;
+                else if (a == "--restore") restoreOnly = true;
+                else if (a == "--lock-now") lockNow = true;
+                else if (a.StartsWith("--test-seconds="))
+                {
+                    int.TryParse(a.Substring("--test-seconds=".Length), out autoSeconds);
+                }
+            }
+
+            if (restoreOnly)
+            {
+                PolicyManager.RestoreFromBackup();
+                return;
+            }
+
+            AppDomain.CurrentDomain.ProcessExit += delegate { PolicyManager.RestoreFromBackup(); };
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs te)
+            {
+                try
+                {
+                    File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ScreenMask.log"),
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  ThreadException: " + te.Exception.ToString() + "\r\n", Encoding.UTF8);
+                }
+                catch { }
+            };
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            AppConfig cfg = AppConfig.Load();
+            bool skipDialog = noBlock || lockNow || autoSeconds > 0;
+            if (!skipDialog)
+            {
+                using (SettingsForm sf = new SettingsForm(cfg))
+                {
+                    if (sf.ShowDialog() != DialogResult.OK) return;
+                    cfg = sf.Result;
+                    cfg.Save();
+                }
+            }
+
+            using (MaskForm form = new MaskForm(noBlock, noExclude, autoSeconds, cfg))
+            {
+                Application.Run(form);
+            }
+            PolicyManager.RestoreFromBackup();
+        }
+    }
+
+    // 启动小界面：设置解锁按键、密码，点“现在锁屏”开始
+    class SettingsForm : Form
+    {
+        private TextBox _txtKeys;
+        private TextBox _txtPwd;
+        private Button _btnStart;
+        private Button _btnDefault;
+        private Button _btnEye;
+        private readonly HashSet<int> _held = new HashSet<int>();
+        private int[] _keys;
+        private bool _capturing;
+
+        public AppConfig Result;
+
+        public SettingsForm(AppConfig cfg)
+        {
+            _keys = (int[])cfg.Keys.Clone();
+
+            Text = "屏幕遮罩锁 - 设置";
+            ClientSize = new Size(470, 330);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei", 10f);
+            BackColor = Color.White;
+            KeyPreview = true;
+
+            Label l1 = new Label();
+            l1.Text = "解锁按键";
+            l1.SetBounds(24, 22, 100, 26);
+            Controls.Add(l1);
+
+            _txtKeys = new TextBox();
+            _txtKeys.ReadOnly = true;
+            _txtKeys.TabStop = false;
+            _txtKeys.BackColor = Color.FromArgb(245, 245, 245);
+            _txtKeys.TextAlign = HorizontalAlignment.Center;
+            _txtKeys.Font = new Font("Microsoft YaHei", 12f, FontStyle.Bold);
+            _txtKeys.SetBounds(130, 18, 310, 34);
+            _txtKeys.Cursor = Cursors.Hand;
+            Controls.Add(_txtKeys);
+
+            Label l1h = new Label();
+            l1h.Text = "用鼠标点一下上面的框，然后同时按住想用的按键（如 C + K），或单个键（如 F12），最多 3 个键";
+            l1h.ForeColor = Color.Gray;
+            l1h.Font = new Font("Microsoft YaHei", 9f);
+            l1h.SetBounds(24, 58, 420, 42);
+            Controls.Add(l1h);
+
+            Label l2 = new Label();
+            l2.Text = "解锁密码";
+            l2.SetBounds(24, 116, 100, 26);
+            Controls.Add(l2);
+
+            _txtPwd = new TextBox();
+            _txtPwd.PasswordChar = '●';
+            _txtPwd.MaxLength = 32;
+            _txtPwd.Font = new Font("Microsoft YaHei", 12f);
+            _txtPwd.SetBounds(130, 112, 274, 34);
+            _txtPwd.Text = cfg.Password;
+            _txtPwd.KeyPress += delegate(object s, KeyPressEventArgs ke)
+            {
+                if (!char.IsControl(ke.KeyChar) && !char.IsLetterOrDigit(ke.KeyChar)) ke.Handled = true;
+            };
+            Controls.Add(_txtPwd);
+
+            _btnEye = new Button();
+            _btnEye.Text = "👁";
+            _btnEye.Font = new Font("Segoe UI Emoji", 12f);
+            _btnEye.FlatStyle = FlatStyle.Flat;
+            _btnEye.FlatAppearance.BorderSize = 0;
+            _btnEye.BackColor = Color.FromArgb(240, 240, 240);
+            _btnEye.ForeColor = Color.DimGray;
+            _btnEye.TabStop = false;
+            _btnEye.Cursor = Cursors.Hand;
+            _btnEye.SetBounds(404, 113, 36, 32);
+            _btnEye.Click += delegate
+            {
+                if (_txtPwd.PasswordChar == '\0')
+                {
+                    _txtPwd.PasswordChar = '●';
+                    _btnEye.Text = "👁";
+                }
+                else
+                {
+                    _txtPwd.PasswordChar = '\0';
+                    _btnEye.Text = "🙈";
+                }
+            };
+            Controls.Add(_btnEye);
+
+            Label l2h = new Label();
+            l2h.Text = "只能数字和字母（不区分大小写），最长 32 位";
+            l2h.ForeColor = Color.Gray;
+            l2h.Font = new Font("Microsoft YaHei", 9f);
+            l2h.SetBounds(24, 152, 420, 24);
+            Controls.Add(l2h);
+
+            _btnDefault = new Button();
+            _btnDefault.Text = "恢复默认 (C + K)";
+            _btnDefault.Font = new Font("Microsoft YaHei", 9f);
+            _btnDefault.SetBounds(130, 186, 150, 30);
+            _btnDefault.Click += delegate
+            {
+                _capturing = false;
+                _held.Clear();
+                _keys = new int[] { 0x43, 0x4B };
+                _txtKeys.BackColor = Color.FromArgb(245, 245, 245);
+                UpdateKeyText();
+            };
+            Controls.Add(_btnDefault);
+
+            _btnStart = new Button();
+            _btnStart.Text = "现在锁屏";
+            _btnStart.Font = new Font("Microsoft YaHei", 14f, FontStyle.Bold);
+            _btnStart.BackColor = Color.FromArgb(0, 120, 215);
+            _btnStart.ForeColor = Color.White;
+            _btnStart.FlatStyle = FlatStyle.Flat;
+            _btnStart.FlatAppearance.BorderSize = 0;
+            _btnStart.SetBounds(130, 248, 310, 52);
+            _btnStart.Click += delegate { OnStartClick(); };
+            Controls.Add(_btnStart);
+
+            AcceptButton = _btnStart;
+
+            _txtKeys.Enter += delegate { BeginCapture(); };
+            _txtKeys.MouseDown += delegate { BeginCapture(); };
+            _txtKeys.Leave += delegate { EndCapture(); };
+            _txtKeys.KeyDown += OnCaptureKeyDown;
+            _txtKeys.KeyUp += OnCaptureKeyUp;
+
+            UpdateKeyText();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (_capturing)
+            {
+                int vk = (int)(keyData & Keys.KeyCode);
+                AddHeld(vk);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void BeginCapture()
+        {
+            _capturing = true;
+            _held.Clear();
+            _txtKeys.BackColor = Color.FromArgb(255, 248, 220);
+            _txtKeys.Text = "请按下想用的按键…";
+        }
+
+        private void EndCapture()
+        {
+            if (!_capturing) return;
+            _capturing = false;
+            _held.Clear();
+            _txtKeys.BackColor = Color.FromArgb(245, 245, 245);
+            UpdateKeyText();
+        }
+
+        private void OnCaptureKeyDown(object sender, KeyEventArgs e)
+        {
+            if (!_capturing) return;
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            AddHeld((int)e.KeyCode);
+        }
+
+        private void OnCaptureKeyUp(object sender, KeyEventArgs e)
+        {
+            if (!_capturing) return;
+            _held.Remove((int)e.KeyCode);
+            e.Handled = true;
+        }
+
+        private void AddHeld(int vk)
+        {
+            if (!_capturing) return;
+            if (!KeyUtil.IsCapturable(vk)) return;
+            if (_held.Count >= 3) return;
+            if (_held.Add(vk))
+            {
+                List<int> list = new List<int>(_held);
+                list.Sort();
+                _keys = list.ToArray();
+                UpdateKeyText();
+            }
+        }
+
+        private void UpdateKeyText()
+        {
+            if (_capturing && _held.Count == 0)
+            {
+                _txtKeys.Text = "请按下想用的按键…";
+            }
+            else
+            {
+                _txtKeys.Text = KeyUtil.Combo(_keys);
+            }
+        }
+
+        private void OnStartClick()
+        {
+            EndCapture();
+            string pwd = _txtPwd.Text.Trim().ToLowerInvariant();
+            if (_keys == null || _keys.Length == 0)
+            {
+                MessageBox.Show(this, "请先设置解锁按键（点一下按键框再按想用的键）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (pwd.Length == 0)
+            {
+                MessageBox.Show(this, "请设置解锁密码（数字或字母）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _txtPwd.Focus();
+                return;
+            }
+            AppConfig result = new AppConfig();
+            result.Keys = (int[])_keys.Clone();
+            result.Password = pwd;
+            Result = result;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    static class PolicyManager
+    {
+        private const string PolicyKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Policies\System";
+
+        // 注意顺序：DisableTaskMgr 在这台机器上写入耗时可达数秒，放到最后，其余三个瞬时生效
+        private static readonly string[] Names = new string[] {
+            "DisableLockWorkstation",
+            "NoLogoff",
+            "HideFastUserSwitching",
+            "DisableTaskMgr"
+        };
+
+        public static string BackupFile
+        {
+            get
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenMask");
+                return Path.Combine(dir, "policies_backup.txt");
+            }
+        }
+
+        public static bool Apply(out string error)
+        {
+            error = null;
+            try
+            {
+                // 清理上次异常退出留下的备份（先恢复原值，再重新备份）
+                if (File.Exists(BackupFile))
+                {
+                    RestoreFromBackupInternal();
+                }
+
+                List<string> lines = new List<string>();
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(PolicyKeyPath, false))
+                {
+                    foreach (string name in Names)
+                    {
+                        if (key == null)
+                        {
+                            lines.Add(name + "|A|");
+                            continue;
+                        }
+                        object val = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                        if (val == null)
+                        {
+                            lines.Add(name + "|A|");
+                        }
+                        else
+                        {
+                            RegistryValueKind kind = key.GetValueKind(name);
+                            if (kind == RegistryValueKind.DWord)
+                                lines.Add(name + "|D|" + ((int)val).ToString());
+                            else if (kind == RegistryValueKind.QWord)
+                                lines.Add(name + "|Q|" + ((long)val).ToString());
+                            else if (kind == RegistryValueKind.String || kind == RegistryValueKind.ExpandString)
+                                lines.Add(name + "|S|" + Convert.ToBase64String(Encoding.UTF8.GetBytes(Convert.ToString(val))));
+                            else
+                                lines.Add(name + "|A|");
+                        }
+                    }
+                }
+
+                string dir = Path.GetDirectoryName(BackupFile);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllLines(BackupFile, lines.ToArray(), Encoding.UTF8);
+
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(PolicyKeyPath))
+                {
+                    foreach (string name in Names)
+                    {
+                        key.SetValue(name, 1, RegistryValueKind.DWord);
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.ToString();
+                return false;
+            }
+        }
+
+        public static bool RestoreFromBackup()
+        {
+            try { return RestoreFromBackupInternal(); }
+            catch { return false; }
+        }
+
+        private static bool RestoreFromBackupInternal()
+        {
+            if (!File.Exists(BackupFile)) return false;
+            string[] lines = File.ReadAllLines(BackupFile, Encoding.UTF8);
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(PolicyKeyPath, true))
+            {
+                if (key != null)
+                {
+                    foreach (string line in lines)
+                    {
+                        string[] p = line.Split(new char[] { '|' }, 3);
+                        if (p.Length < 3) continue;
+                        string name = p[0];
+                        string code = p[1];
+                        string data = p[2];
+                        if (code == "A")
+                        {
+                            key.DeleteValue(name, false);
+                        }
+                        else if (code == "D")
+                        {
+                            int v;
+                            if (int.TryParse(data, out v)) key.SetValue(name, v, RegistryValueKind.DWord);
+                        }
+                        else if (code == "Q")
+                        {
+                            long v;
+                            if (long.TryParse(data, out v)) key.SetValue(name, v, RegistryValueKind.QWord);
+                        }
+                        else if (code == "S")
+                        {
+                            key.SetValue(name, Encoding.UTF8.GetString(Convert.FromBase64String(data)), RegistryValueKind.String);
+                        }
+                    }
+                }
+            }
+            File.Delete(BackupFile);
+            return true;
+        }
+    }
+
+    static class Native
+    {
+        public const int WH_KEYBOARD_LL = 13;
+        public const int WH_MOUSE_LL = 14;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
+        public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
+
+        public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+        public const uint ES_CONTINUOUS = 0x80000000;
+        public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
+        public const uint SWP_NOACTIVATE = 0x0010;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        public delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint SetThreadExecutionState(uint esFlags);
+
+        public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwEventTime);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
+        public const uint EVENT_OBJECT_SHOW = 0x8002;
+        public const uint EVENT_OBJECT_REORDER = 0x8004;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    }
+
+    // 毛玻璃背景：锁屏瞬间截一张桌面，重度块平均模糊后再双三次放回全屏，并叠一层深色
+    static class FrostedGlass
+    {
+        public static Bitmap Capture(Rectangle vs)
+        {
+            using (Bitmap raw = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(raw))
+                {
+                    g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+                }
+
+                int rw = raw.Width, rh = raw.Height;
+                BitmapData bd = raw.LockBits(new Rectangle(0, 0, rw, rh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                int[] src = new int[rw * rh];
+                Marshal.Copy(bd.Scan0, src, 0, src.Length);
+                raw.UnlockBits(bd);
+
+                // 1) 每约 30x30 像素块求平均颜色（字迹在这一步就被彻底抹平）
+                int sw = Math.Max(4, rw / 30);
+                int sh = Math.Max(4, rh / 30);
+                int[] small = new int[sw * sh];
+                for (int y = 0; y < sh; y++)
+                {
+                    int y0 = y * rh / sh, y1 = (y + 1) * rh / sh;
+                    for (int x = 0; x < sw; x++)
+                    {
+                        int x0 = x * rw / sw, x1 = (x + 1) * rw / sw;
+                        long r = 0, gr = 0, b = 0, cnt = 0;
+                        for (int yy = y0; yy < y1; yy++)
+                        {
+                            int row = yy * rw;
+                            for (int xx = x0; xx < x1; xx++)
+                            {
+                                int p = src[row + xx];
+                                b += p & 0xFF;
+                                gr += (p >> 8) & 0xFF;
+                                r += (p >> 16) & 0xFF;
+                                cnt++;
+                            }
+                        }
+                        int ri = (int)(r / cnt), gi = (int)(gr / cnt), bi = (int)(b / cnt);
+                        small[y * sw + x] = unchecked((int)(0xFF000000u | ((uint)ri << 16) | ((uint)gi << 8) | (uint)bi));
+                    }
+                }
+
+                // 2) 小块上再做两遍 3x3 均值，过渡更柔和
+                small = Blur3(small, sw, sh, 2);
+
+                // 3) 暗化蒙层直接算进小块像素（不用 GDI+ 半透明叠色：实测放大后 FillRectangle 半透明只生效约六成）
+                const int tintAlpha = 155, tR = 10, tG = 12, tB = 18;
+                for (int i = 0; i < small.Length; i++)
+                {
+                    int v = small[i];
+                    int r = (v >> 16) & 0xFF, g2 = (v >> 8) & 0xFF, b2 = v & 0xFF;
+                    r = (r * (255 - tintAlpha) + tR * tintAlpha + 127) / 255;
+                    g2 = (g2 * (255 - tintAlpha) + tG * tintAlpha + 127) / 255;
+                    b2 = (b2 * (255 - tintAlpha) + tB * tintAlpha + 127) / 255;
+                    small[i] = unchecked((int)(0xFF000000u | ((uint)r << 16) | ((uint)g2 << 8) | (uint)b2));
+                }
+
+                // 4) 放大回全屏
+                using (Bitmap sb = new Bitmap(sw, sh, PixelFormat.Format32bppArgb))
+                {
+                    BitmapData sbd = sb.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                    Marshal.Copy(small, 0, sbd.Scan0, small.Length);
+                    sb.UnlockBits(sbd);
+
+                    Bitmap big = new Bitmap(rw, rh, PixelFormat.Format32bppArgb);
+                    using (Graphics g = Graphics.FromImage(big))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.CompositingQuality = CompositingQuality.HighQuality;
+                        g.DrawImage(sb, new Rectangle(0, 0, rw, rh), 0, 0, sw, sh, GraphicsUnit.Pixel);
+                    }
+                    return big;
+                }
+            }
+        }
+
+        private static int[] Blur3(int[] p, int w, int h, int passes)
+        {
+            int[] a = p;
+            int[] b = new int[p.Length];
+            for (int k = 0; k < passes; k++)
+            {
+                for (int y = 0; y < h; y++)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        int r = 0, g = 0, bl = 0, c = 0;
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int yy = y + dy;
+                            if (yy < 0 || yy >= h) continue;
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int xx = x + dx;
+                                if (xx < 0 || xx >= w) continue;
+                                int v = a[yy * w + xx];
+                                r += (v >> 16) & 0xFF;
+                                g += (v >> 8) & 0xFF;
+                                bl += v & 0xFF;
+                                c++;
+                            }
+                        }
+                        b[y * w + x] = unchecked((int)(0xFF000000u | ((uint)(r / c) << 16) | ((uint)(g / c) << 8) | (uint)(bl / c)));
+                    }
+                }
+                int[] t = a;
+                a = b;
+                b = t;
+            }
+            return a;
+        }
+    }
+
+    class MaskForm : Form
+    {
+        private const int VK_RETURN = 0x0D;
+        private const int VK_ESC = 0x1B;
+        private const int VK_BACK = 0x08;
+
+        private readonly bool _noBlock;
+        private readonly bool _noExclude;
+        private readonly int _autoSeconds;
+        private readonly int[] _unlockKeys;
+        private readonly string _password;
+        private readonly string _comboText;
+
+        private Label _lblTitle;
+        private Label _lblSub;
+        private Panel _panel;
+        private Label _lblPrompt;
+        private Label _lblPwd;
+        private Label _lblMsg;
+
+        private readonly HashSet<int> _down = new HashSet<int>();
+        private bool _pwdMode;
+        private bool _unlocked;
+        private bool _pwdError;
+        private string _input = "";
+
+        private IntPtr _kbHook = IntPtr.Zero;
+        private IntPtr _mouseHook = IntPtr.Zero;
+        private Native.LowLevelProc _kbProc;
+        private Native.LowLevelProc _mouseProc;
+        private System.Windows.Forms.Timer _timer;
+        private System.Windows.Forms.Timer _autoTimer;
+
+        private Native.WinEventDelegate _winEventProc;
+        private IntPtr _hookForeground = IntPtr.Zero;
+        private IntPtr _hookShow = IntPtr.Zero;
+        private IntPtr _hookMinEnd = IntPtr.Zero;
+        private IntPtr _hookReorder = IntPtr.Zero;
+        private int _lastRaiseTick;
+
+        private ManualResetEvent _policyDone;
+        private bool _policyOk;
+
+        private bool _cleaned;
+        private string _logFile;
+        private bool _logInTemp;
+
+        public MaskForm(bool noBlock, bool noExclude, int autoSeconds, AppConfig cfg)
+        {
+            _noBlock = noBlock;
+            _noExclude = noExclude;
+            _autoSeconds = autoSeconds;
+            _unlockKeys = (int[])cfg.Keys.Clone();
+            _password = cfg.Password.ToLowerInvariant();
+            _comboText = KeyUtil.Combo(_unlockKeys);
+
+            Text = "ScreenMask";
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = SystemInformation.VirtualScreen;
+            BackColor = Color.Black;
+            Opacity = 1.0;
+            KeyPreview = false;
+
+            // 毛玻璃：在窗口显示之前先截当前桌面并模糊成背景；失败则退回纯黑不透明
+            try
+            {
+                _backdrop = FrostedGlass.Capture(Bounds);
+                BackgroundImage = _backdrop;
+                BackgroundImageLayout = ImageLayout.None;
+                BackColor = Color.FromArgb(12, 14, 20);
+            }
+            catch (Exception ex)
+            {
+                _backdrop = null;
+                Log("FrostedGlass capture failed: " + ex.ToString());
+            }
+
+            BuildUi();
+        }
+
+        private Bitmap _backdrop;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                return cp;
+            }
+        }
+
+        private void Log(string msg)
+        {
+            try
+            {
+                if (_logFile == null)
+                {
+                    _logFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ScreenMask.log");
+                }
+                try
+                {
+                    File.AppendAllText(_logFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + msg + "\r\n", Encoding.UTF8);
+                }
+                catch
+                {
+                    if (!_logInTemp)
+                    {
+                        _logInTemp = true;
+                        _logFile = Path.Combine(Path.GetTempPath(), "ScreenMask.log");
+                        File.AppendAllText(_logFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + msg + "\r\n", Encoding.UTF8);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void BuildUi()
+        {
+            Font titleFont = new Font("Microsoft YaHei", 44f, FontStyle.Bold);
+            Font subFont = new Font("Microsoft YaHei", 18f, FontStyle.Regular);
+
+            _lblTitle = new Label();
+            _lblTitle.AutoSize = false;
+            _lblTitle.BackColor = Color.Transparent;
+            _lblTitle.ForeColor = Color.White;
+            _lblTitle.Font = titleFont;
+            _lblTitle.TextAlign = ContentAlignment.MiddleCenter;
+            _lblTitle.Text = "屏幕已锁定";
+            Controls.Add(_lblTitle);
+
+            _lblSub = new Label();
+            _lblSub.AutoSize = false;
+            _lblSub.BackColor = Color.Transparent;
+            _lblSub.ForeColor = Color.FromArgb(235, 238, 245);
+            _lblSub.Font = subFont;
+            _lblSub.TextAlign = ContentAlignment.MiddleCenter;
+            _lblSub.Text = "按 " + _comboText + " 输入密码解锁";
+            Controls.Add(_lblSub);
+
+            _panel = new Panel();
+            _panel.BackColor = Color.FromArgb(28, 28, 32);
+            _panel.Size = new Size(580, 320);
+            _panel.Visible = false;
+            Controls.Add(_panel);
+
+            _lblPrompt = new Label();
+            _lblPrompt.AutoSize = false;
+            _lblPrompt.BackColor = Color.Transparent;
+            _lblPrompt.ForeColor = Color.White;
+            _lblPrompt.Font = new Font("Microsoft YaHei", 16f, FontStyle.Bold);
+            _lblPrompt.TextAlign = ContentAlignment.MiddleCenter;
+            _lblPrompt.Text = "输入解锁密码";
+            _lblPrompt.SetBounds(0, 28, 580, 44);
+            _panel.Controls.Add(_lblPrompt);
+
+            _lblPwd = new Label();
+            _lblPwd.AutoSize = false;
+            _lblPwd.BackColor = Color.Transparent;
+            _lblPwd.ForeColor = Color.Gray;
+            _lblPwd.Font = new Font("Microsoft YaHei", 30f, FontStyle.Bold);
+            _lblPwd.TextAlign = ContentAlignment.MiddleCenter;
+            _lblPwd.Text = "请输入密码";
+            _lblPwd.SetBounds(0, 96, 580, 76);
+            _panel.Controls.Add(_lblPwd);
+
+            _lblMsg = new Label();
+            _lblMsg.AutoSize = false;
+            _lblMsg.BackColor = Color.Transparent;
+            _lblMsg.ForeColor = Color.Gray;
+            _lblMsg.Font = new Font("Microsoft YaHei", 12f, FontStyle.Regular);
+            _lblMsg.TextAlign = ContentAlignment.MiddleCenter;
+            _lblMsg.Text = "输入密码后按 Enter 确认，按 Esc 取消";
+            _lblMsg.SetBounds(0, 200, 580, 36);
+            _panel.Controls.Add(_lblMsg);
+        }
+
+        private void LayoutUi()
+        {
+            Rectangle vs = Bounds;
+            Rectangle pb = Screen.PrimaryScreen.Bounds;
+            int cx = pb.X + pb.Width / 2 - vs.X;
+            int cy = pb.Y + pb.Height / 2 - vs.Y;
+
+            _lblTitle.SetBounds(0, cy - 220, Width, 110);
+            _lblSub.SetBounds(0, cy - 90, Width, 54);
+            _panel.Location = new Point(cx - _panel.Width / 2, cy - _panel.Height / 2);
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            LayoutUi();
+            Log("OnLoad bounds=" + Bounds.ToString() + " virtual=" + SystemInformation.VirtualScreen.ToString()
+                + " noBlock=" + _noBlock + " noExclude=" + _noExclude + " autoSeconds=" + _autoSeconds
+                + " combo=" + _comboText + " frostedBackdrop=" + (_backdrop != null));
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (!_noExclude)
+            {
+                bool ok = Native.SetWindowDisplayAffinity(Handle, Native.WDA_EXCLUDEFROMCAPTURE);
+                Log("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)=" + ok + " lastError=" + Marshal.GetLastWin32Error());
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            try
+            {
+                Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
+
+                _timer = new System.Windows.Forms.Timer();
+                _timer.Interval = 30;
+                _timer.Tick += delegate { KeepOnTop(); };
+                _timer.Start();
+                InstallWinEvents();
+
+                if (!_noBlock)
+                {
+                    // 第一步：先装钩子，确保从这一刻起键鼠全部失效
+                    InstallHooks();
+
+                    // 第二步：策略写入放到后台线程（DisableTaskMgr 写入可能耗时数秒，不能卡住消息循环）
+                    _policyDone = new ManualResetEvent(false);
+                    _policyOk = false;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            string err;
+                            _policyOk = PolicyManager.Apply(out err);
+                            Log("PolicyManager.Apply=" + _policyOk + (err == null ? "" : (" err=" + err)));
+                        }
+                        catch (Exception ex)
+                        {
+                            Log("PolicyManager.Apply EX: " + ex.ToString());
+                            _policyOk = false;
+                        }
+                        finally
+                        {
+                            _policyDone.Set();
+                        }
+                        if (!_policyOk)
+                        {
+                            Log("策略写入失败，自动解除遮罩退出");
+                            try { BeginInvoke(new Action(DoUnlock)); } catch { }
+                        }
+                    });
+                }
+
+                if (_autoSeconds > 0)
+                {
+                    _autoTimer = new System.Windows.Forms.Timer();
+                    _autoTimer.Interval = _autoSeconds * 1000;
+                    _autoTimer.Tick += delegate
+                    {
+                        _autoTimer.Stop();
+                        Log("auto test unlock");
+                        DoUnlock();
+                    };
+                    _autoTimer.Start();
+                }
+                Log("OnShown done timerEnabled=" + _timer.Enabled + " block=" + (!_noBlock));
+            }
+            catch (Exception ex)
+            {
+                Log("OnShown EX: " + ex.ToString());
+                DoUnlock();
+            }
+        }
+
+        private void InstallHooks()
+        {
+            _kbProc = KeyboardHookProc;
+            _mouseProc = MouseHookProc;
+            IntPtr mod = Native.GetModuleHandle(null);
+            _kbHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _kbProc, mod, 0);
+            _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, mod, 0);
+            Log("InstallHooks kb=" + _kbHook + " mouse=" + _mouseHook + " lastError=" + Marshal.GetLastWin32Error());
+            if (_kbHook == IntPtr.Zero || _mouseHook == IntPtr.Zero)
+            {
+                Log("钩子安装失败，解除遮罩退出");
+                DoUnlock();
+            }
+        }
+
+        private IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !_unlocked)
+            {
+                int msg = wParam.ToInt32();
+                Native.KBDLLHOOKSTRUCT info = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                int vk = KeyUtil.NormalizeHookVk((int)info.vkCode);
+                if (msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN)
+                {
+                    bool repeat = _down.Contains(vk);
+                    _down.Add(vk);
+                    if (!repeat) HandleKeyDown(vk);
+                }
+                else if (msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP)
+                {
+                    _down.Remove(vk);
+                }
+                return (IntPtr)1;
+            }
+            return Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+        }
+
+        private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !_unlocked) return (IntPtr)1;
+            return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private bool ComboDown()
+        {
+            for (int i = 0; i < _unlockKeys.Length; i++)
+            {
+                if (!_down.Contains(_unlockKeys[i])) return false;
+            }
+            return true;
+        }
+
+        private void HandleKeyDown(int vk)
+        {
+            if (!_pwdMode)
+            {
+                if (ComboDown())
+                {
+                    _pwdMode = true;
+                    _input = "";
+                    _pwdError = false;
+                    Log("pwd mode entered");
+                    UpdateUi();
+                }
+                return;
+            }
+
+            if (vk >= 0x30 && vk <= 0x39)
+            {
+                AppendChar((char)('0' + (vk - 0x30)));
+            }
+            else if (vk >= 0x60 && vk <= 0x69)
+            {
+                AppendChar((char)('0' + (vk - 0x60)));
+            }
+            else if (vk >= 0x41 && vk <= 0x5A)
+            {
+                AppendChar((char)('a' + (vk - 0x41)));
+            }
+            else if (vk == VK_BACK)
+            {
+                if (_input.Length > 0) _input = _input.Substring(0, _input.Length - 1);
+                _pwdError = false;
+                UpdateUi();
+            }
+            else if (vk == VK_RETURN)
+            {
+                CheckPwd();
+            }
+            else if (vk == VK_ESC)
+            {
+                _pwdMode = false;
+                _input = "";
+                _pwdError = false;
+                Log("pwd mode cancelled");
+                UpdateUi();
+            }
+        }
+
+        private void AppendChar(char c)
+        {
+            if (_input.Length < 64) _input += c;
+            _pwdError = false;
+            UpdateUi();
+        }
+
+        private void CheckPwd()
+        {
+            if (_input == _password)
+            {
+                Log("password ok");
+                DoUnlock();
+            }
+            else
+            {
+                Log("password wrong len=" + _input.Length);
+                _pwdError = true;
+                _input = "";
+                UpdateUi();
+            }
+        }
+
+        private void UpdateUi()
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(UpdateUi)); } catch { }
+                return;
+            }
+            _panel.Visible = _pwdMode;
+            _lblTitle.Visible = !_pwdMode;
+            _lblSub.Visible = !_pwdMode;
+            _lblPwd.Text = _input.Length == 0 ? "请输入密码" : new string('●', _input.Length);
+            _lblPwd.ForeColor = _input.Length == 0 ? Color.Gray : Color.White;
+            _lblMsg.Text = _pwdError ? "密码错误，请重新输入" : "输入密码后按 Enter 确认，按 Esc 取消";
+            _lblMsg.ForeColor = _pwdError ? Color.OrangeRed : Color.Gray;
+        }
+
+        private void InstallWinEvents()
+        {
+            _winEventProc = WinEventProc;
+            uint flags = Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS;
+            _hookForeground = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _winEventProc, 0, 0, flags);
+            _hookShow = Native.SetWinEventHook(Native.EVENT_OBJECT_SHOW, Native.EVENT_OBJECT_SHOW, IntPtr.Zero, _winEventProc, 0, 0, flags);
+            _hookMinEnd = Native.SetWinEventHook(Native.EVENT_SYSTEM_MINIMIZEEND, Native.EVENT_SYSTEM_MINIMIZEEND, IntPtr.Zero, _winEventProc, 0, 0, flags);
+            _hookReorder = Native.SetWinEventHook(Native.EVENT_OBJECT_REORDER, Native.EVENT_OBJECT_REORDER, IntPtr.Zero, _winEventProc, 0, 0, flags);
+            Log("InstallWinEvents fg=" + _hookForeground + " show=" + _hookShow + " minEnd=" + _hookMinEnd + " reorder=" + _hookReorder);
+        }
+
+        private void WinEventProc(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwEventTime)
+        {
+            if (_unlocked) return;
+            if (eventType == Native.EVENT_OBJECT_SHOW && idObject != 0) return; // 只关心顶层窗口的显示
+            RaiseMask();
+        }
+
+        private void RaiseMask()
+        {
+            if (_unlocked || !IsHandleCreated || IsDisposed) return;
+            try
+            {
+                int now = Environment.TickCount;
+                if (unchecked(now - _lastRaiseTick) < 15) return;
+                _lastRaiseTick = now;
+                Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        private void KeepOnTop()
+        {
+            if (_unlocked || !IsHandleCreated) return;
+            RaiseMask();
+            try
+            {
+                Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
+            }
+            catch { }
+        }
+
+        private void DoUnlock()
+        {
+            if (_unlocked) return;
+            _unlocked = true;
+            Log("unlocked");
+            Cleanup();
+            try
+            {
+                if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(Close));
+                else Close();
+            }
+            catch { }
+        }
+
+        private void Cleanup()
+        {
+            if (_cleaned) return;
+            _cleaned = true;
+            // 1. 先撤钩子，立刻恢复输入
+            try
+            {
+                if (_kbHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_kbHook); _kbHook = IntPtr.Zero; }
+                if (_mouseHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+            }
+            catch { }
+            try
+            {
+                if (_hookForeground != IntPtr.Zero) { Native.UnhookWinEvent(_hookForeground); _hookForeground = IntPtr.Zero; }
+                if (_hookShow != IntPtr.Zero) { Native.UnhookWinEvent(_hookShow); _hookShow = IntPtr.Zero; }
+                if (_hookMinEnd != IntPtr.Zero) { Native.UnhookWinEvent(_hookMinEnd); _hookMinEnd = IntPtr.Zero; }
+                if (_hookReorder != IntPtr.Zero) { Native.UnhookWinEvent(_hookReorder); _hookReorder = IntPtr.Zero; }
+            }
+            catch { }
+            // 2. 等后台策略写入流程结束（期间无论写成功与否），再从备份恢复原值
+            try
+            {
+                if (_policyDone != null) _policyDone.WaitOne(30000);
+            }
+            catch { }
+            bool r = PolicyManager.RestoreFromBackup();
+            Log("Cleanup policiesRestored=" + r);
+            try { Native.SetThreadExecutionState(Native.ES_CONTINUOUS); } catch { }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            Cleanup();
+            base.OnFormClosing(e);
+        }
+    }
+}
